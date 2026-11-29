@@ -73,7 +73,8 @@ def test_train_package_and_serve(lake, tmp_path):
         (model_dir / name).parent.mkdir(parents=True, exist_ok=True)
         (model_dir / name).write_bytes(data)
     m = inference.model_fn(str(model_dir))
-    spike_row = anomaly_df.loc[anomaly_df["ret_z"].idxmin(), RCF_FEATURES]
+    # by position: both coins share timestamps, so .loc[timestamp] would return 2 rows
+    spike_row = anomaly_df[RCF_FEATURES].iloc[int(anomaly_df["ret_z"].to_numpy().argmin())]
     calm_row = anomaly_df[RCF_FEATURES].median()
     csv = "\n".join(",".join("" if pd.isna(v) else str(v) for v in row) for row in (spike_row, calm_row))
     out, ctype = inference.output_fn(inference.predict_fn(inference.input_fn(csv.encode(), "text/csv"), m), "")
