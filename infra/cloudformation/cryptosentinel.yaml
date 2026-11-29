@@ -56,6 +56,11 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Latest Amazon Linux 2023 image, resolved by AWS at deploy time.
+  PublicDashboard:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: '"true" = the dashboard (read-only) is open to everyone; "false" = only MyIp.'
   EnableGlueEtl:
     Type: String
     AllowedValues: ["true", "false"]
@@ -80,6 +85,7 @@ Parameters:
 
 Conditions:
   GlueEtl: !Equals [!Ref EnableGlueEtl, "true"]
+  IsPublic: !Equals [!Ref PublicDashboard, "true"]
   MakeBucket: !Equals [!Ref CreateBucket, "true"]
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasXgb: !Not [!Equals [!Ref XgbModelDataUrl, ""]]
@@ -282,7 +288,11 @@ Resources:
     Properties:
       GroupDescription: CryptoSentinel - dashboard from one IP only (shell access via Session Manager)
       SecurityGroupIngress:
-        - {IpProtocol: tcp, FromPort: 8501, ToPort: 8501, CidrIp: !Ref MyIp, Description: Streamlit dashboard}
+        - IpProtocol: tcp
+          FromPort: 8501
+          ToPort: 8501
+          CidrIp: !If [IsPublic, 0.0.0.0/0, !Ref MyIp]
+          Description: Streamlit dashboard (read-only)
       Tags:
         - {Key: project, Value: cryptosentinel}
 
@@ -377,6 +387,14 @@ Resources:
           systemctl daemon-reload
           systemctl enable --now cs-autostop.timer
           echo "BOOTSTRAP DONE"
+
+  DashboardIp:                  # fixed public address: survives stop/start (same $0.005/h as any public IPv4)
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref AppInstance
+      Tags:
+        - {Key: project, Value: cryptosentinel}
 
   # ------------------------------------------------------------------ 5. ETL + SQL
   GlueDatabase:
@@ -525,13 +543,13 @@ Outputs:
   InstanceId:
     Value: !Ref AppInstance
   PublicIp:
-    Value: !GetAtt AppInstance.PublicIp
-    Description: Changes after every stop/start.
+    Value: !Ref DashboardIp
+    Description: Elastic IP, stays the same across stop/start.
   Shell:
     Description: Browser shell on the instance (no key needed)
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/systems-manager/session-manager/${AppInstance}?region=${AWS::Region}
   DashboardApp:
-    Value: !Sub http://${AppInstance.PublicIp}:8501
+    Value: !Sub http://${DashboardIp}:8501
   CloudWatchDashboard:
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/CryptoSentinel
   DataLake:
