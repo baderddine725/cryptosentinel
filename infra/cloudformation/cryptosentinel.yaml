@@ -48,10 +48,10 @@ Parameters:
     Description: c7i-flex.large (2 vCPU, 4 GB) and m7i-flex.large (8 GB) are allowed on the AWS Free plan; t3.medium is not.
   AutoStopHourUtc:
     Type: Number
-    Default: 21
-    MinValue: 0
+    Default: -1
+    MinValue: -1
     MaxValue: 23
-    Description: The instance stops itself every day at this hour (UTC). 21 = 22:00 in Tunis.
+    Description: The instance stops itself every day at this hour (UTC), e.g. 21 = 22:00 in Tunis. -1 = runs 24/7 (public dashboard).
   AmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
@@ -379,13 +379,15 @@ Resources:
             sleep 5
           done
           bash infra/create_topics.sh
-          # 4. Budget guard: stop the instance every day at ${AutoStopHourUtc}:00 UTC
-          printf '[Service]\nType=oneshot\nExecStart=/usr/sbin/shutdown -h now\n' \
-            > /etc/systemd/system/cs-autostop.service
-          printf '[Timer]\nOnCalendar=*-*-* ${AutoStopHourUtc}:00:00 UTC\n[Install]\nWantedBy=timers.target\n' \
-            > /etc/systemd/system/cs-autostop.timer
-          systemctl daemon-reload
-          systemctl enable --now cs-autostop.timer
+          # 4. Budget guard (optional): stop the instance every day at ${AutoStopHourUtc}:00 UTC
+          if [ ${AutoStopHourUtc} -ge 0 ]; then
+            printf '[Service]\nType=oneshot\nExecStart=/usr/sbin/shutdown -h now\n' \
+              > /etc/systemd/system/cs-autostop.service
+            printf '[Timer]\nOnCalendar=*-*-* ${AutoStopHourUtc}:00:00 UTC\n[Install]\nWantedBy=timers.target\n' \
+              > /etc/systemd/system/cs-autostop.timer
+            systemctl daemon-reload
+            systemctl enable --now cs-autostop.timer
+          fi
           echo "BOOTSTRAP DONE"
 
   DashboardIp:                  # fixed public address: survives stop/start (same $0.005/h as any public IPv4)
@@ -524,7 +526,7 @@ Resources:
       DashboardBody: !Sub |
         {"widgets": [
           {"type": "text", "x": 0, "y": 0, "width": 24, "height": 5, "properties": {"markdown":
-            "# CryptoSentinel - live architecture\n**Binance + news** -> **Kafka on EC2** (${AppInstance}) -> **S3 lake** (${BucketName}) -> **Athena** -> **features** -> **SageMaker** (cs-anomaly: Isolation Forest, cs-xgb: volatility) -> **LLM explanation** (${LlmProvider}: ${LlmModel}) -> **SNS** e-mail + **DynamoDB** cs-alerts\n\nShell: EC2 console -> cs-app -> Connect -> Session Manager. The instance stops itself daily at ${AutoStopHourUtc}:00 UTC."}},
+            "# CryptoSentinel - live architecture\n**Binance + news** -> **Kafka on EC2** (${AppInstance}) -> **S3 lake** (${BucketName}) -> **Athena** -> **features** -> **SageMaker** (cs-anomaly: Isolation Forest, cs-xgb: volatility) -> **LLM explanation** (${LlmProvider}: ${LlmModel}) -> **SNS** e-mail + **DynamoDB** cs-alerts\n\nShell: EC2 console -> cs-app -> Connect -> Session Manager. Auto-stop hour (UTC, -1 = 24/7): ${AutoStopHourUtc}."}},
           {"type": "metric", "x": 0, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - CPU % (Kafka + services)", "region": "${AWS::Region}", "stat": "Average", "period": 300,
             "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${AppInstance}"]]}},
           {"type": "metric", "x": 12, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - network in (live market data)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,

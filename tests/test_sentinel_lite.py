@@ -130,8 +130,9 @@ def test_endpoint_failure_pauses_and_falls_back(monkeypatch):
             raise RuntimeError("Endpoint cs-anomaly not found")
 
     m._client = Broken()
+    m.RETRY_DELAY_S = 0
     assert m.anomaly({"BTCUSDT": {}}) is None and m.anomaly({"BTCUSDT": {}}) is None
-    assert Broken.calls == 1                      # paused after the first failure
+    assert Broken.calls == 2                      # one retry, then paused until the next minute
     assert m.volatility({"BTCUSDT": {}}) is None  # not configured -> no call at all
 
 
@@ -175,3 +176,24 @@ def test_volatility_plain_text_answer(monkeypatch):
     assert m.volatility({"A": {}, "B": {}}) == {"A": round(100 * 2.718281828 ** -5, 3), "B": round(100 * 2.718281828 ** -4, 3)}
     monkeypatch.setattr(m, "_invoke", lambda kind, rows: "<html>oops</html>")
     assert m.volatility({"A": {}}) is None
+
+
+
+def test_endpoint_retry_recovers_cold_start():
+    import prototype.sentinel_lite as sl
+    m = sl.Models()
+    m.endpoints = {"anomaly": "cs-anomaly", "volatility": ""}
+    m.RETRY_DELAY_S = 0
+
+    class Flaky:
+        calls = 0
+        def invoke_endpoint(self, **kw):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise RuntimeError("could not get a response")    # new serverless container
+            import io
+            return {"Body": io.BytesIO(b'[{"score": 0.5, "anomaly": false}]')}
+
+    m._client = Flaky()
+    assert m.anomaly({"BTCUSDT": {}}) == {"BTCUSDT": {"score": 0.5, "anomaly": False}}
+    assert Flaky.calls == 2 and not m.paused_until

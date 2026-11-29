@@ -53,21 +53,39 @@ def fake_backend(monkeypatch):
     import common.storage as storage
     monkeypatch.setattr(serving, "read_live", fake_live)
     monkeypatch.setattr(serving, "read_alerts", lambda limit=100: [ALERT])
-    monkeypatch.setattr(serving, "read_news", lambda coins, limit=30: [
+    monkeypatch.setattr(serving, "read_news", lambda coins, limit=40: [
         {"title": "Exchange hack", "url": "https://n/1", "source": "x", "coin": "BTCUSDT",
          "published_ms": NOW_MS - 900_000, "ts_id": "1"}])
     monkeypatch.setattr(storage, "list_keys", lambda prefix: ["models/20261129-1706/metrics.json"])
     monkeypatch.setattr(storage, "get_bytes", lambda key: json.dumps(REPORT).encode())
 
 
-def test_dashboard_renders(fake_backend):
-    at = AppTest.from_file(APP, default_timeout=60).run()
+def markdown_text(at) -> str:
+    return "\n".join(m.value for m in at.markdown)
+
+
+@pytest.mark.parametrize("view", ["Overview", "Market", "Alerts", "News", "Models"])
+def test_every_view_renders(fake_backend, view):
+    at = AppTest.from_file(APP, default_timeout=60)
+    at.session_state["view"] = view
+    at.run()
     assert not at.exception, at.exception
-    labels = [m.label for m in at.metric]
-    assert "Coins live" in labels and "Test R²" in labels and "Anomaly score" in labels
-    assert at.metric[labels.index("Detector")].value == "SageMaker model"
-    assert at.metric[labels.index("Alerts, last 24 h")].value == "1"
-    assert any("BTCUSDT" in e.label and "MEDIUM" in e.label for e in at.expander)
+    text = markdown_text(at)
+    assert "CryptoSentinel" in text and "Live" in text            # header + status
+    expected = {"Overview": ["Overall market risk", "Critical alerts", "Market now"],
+                "Market": ["BTC price", "Anomaly score", "Volatility"],
+                "Alerts": ["A listed headline explains it.", "MEDIUM".title()],
+                "News": ["Exchange hack"],
+                "Models": ["Test R²", "0.800", "Alert threshold", "Operational health"]}[view]
+    for word in expected:
+        assert word in text, (view, word)
+
+
+def test_overview_risk_uses_real_alerts(fake_backend):
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    text = markdown_text(at)
+    assert "alert(s) in the last hour" in text                   # the BTC alert 10 min ago -> High
+    assert "&lt;" not in text or "<script" not in text
 
 
 def test_dashboard_without_data(monkeypatch):
@@ -80,3 +98,18 @@ def test_dashboard_without_data(monkeypatch):
     at = AppTest.from_file(APP, default_timeout=60).run()
     assert not at.exception
     assert any("No live data yet" in w.value for w in at.warning)
+    assert "Offline" in markdown_text(at)
+
+
+def test_backend_failure_shows_error_not_crash(monkeypatch):
+    import common.serving as serving
+    import common.storage as storage
+    def boom(*a, **k):
+        raise RuntimeError("DynamoDB down")
+    monkeypatch.setattr(serving, "read_live", boom)
+    monkeypatch.setattr(serving, "read_alerts", boom)
+    monkeypatch.setattr(serving, "read_news", boom)
+    monkeypatch.setattr(storage, "list_keys", boom)
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert not at.exception
+    assert any("unavailable" in e.value for e in at.error)

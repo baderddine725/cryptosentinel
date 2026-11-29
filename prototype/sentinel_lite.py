@@ -69,23 +69,34 @@ class Models:
             return repr(v) if math.isfinite(v) else ""
         return "\n".join(",".join(cell(v) for v in r) for r in rows)
 
+    RETRY_DELAY_S = 2      # serverless endpoints recycle containers: the 1st call to a new one can fail
+    PAUSE_S = 60           # after a failed retry: rule-based fallback until the next minute
+
     def _invoke(self, kind: str, rows: list[list]):
         name = self.endpoints[kind]
         if not name or time.time() < self.paused_until.get(kind, 0):
             return None
-        try:
-            if self._client is None:
-                import boto3
-                from botocore.config import Config
-                self._client = boto3.client("sagemaker-runtime",
-                                            config=Config(read_timeout=20, retries={"max_attempts": 1}))
-            r = self._client.invoke_endpoint(EndpointName=name, ContentType="text/csv",
-                                             Accept="application/json", Body=self.csv(rows))
-            return r["Body"].read().decode()
-        except Exception as e:
-            self.paused_until[kind] = time.time() + 600
-            log.warning("%s endpoint %s unavailable (%s): rule-based fallback for 10 min", kind, name, e)
-            return None
+        body = self.csv(rows)
+        for attempt in (1, 2):
+            try:
+                if self._client is None:
+                    import boto3
+                    from botocore.config import Config
+                    self._client = boto3.client("sagemaker-runtime",
+                                                config=Config(read_timeout=20, retries={"max_attempts": 1}))
+                r = self._client.invoke_endpoint(EndpointName=name, ContentType="text/csv",
+                                                 Accept="application/json", Body=body)
+                if attempt == 2:
+                    log.info("%s endpoint %s answered on retry", kind, name)
+                return r["Body"].read().decode()
+            except Exception as e:
+                if attempt == 1:
+                    time.sleep(self.RETRY_DELAY_S)
+                    continue
+                self.paused_until[kind] = time.time() + self.PAUSE_S
+                log.warning("%s endpoint %s unavailable after retry (%s): rule-based fallback this minute",
+                            kind, name, e)
+                return None
 
     def anomaly(self, feats: dict) -> dict | None:
         from processing.features import RCF_FEATURES
