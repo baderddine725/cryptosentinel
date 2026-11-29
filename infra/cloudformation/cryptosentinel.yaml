@@ -43,8 +43,9 @@ Parameters:
     Description: Public Git repository with the application code.
   InstanceType:
     Type: String
-    Default: t3.medium
-    AllowedValues: [t3.small, t3.medium, t3.large]
+    Default: c7i-flex.large
+    AllowedValues: [c7i-flex.large, m7i-flex.large, t3.small, t3.medium, t3.large]
+    Description: c7i-flex.large (2 vCPU, 4 GB) and m7i-flex.large (8 GB) are allowed on the AWS Free plan; t3.medium is not.
   AutoStopHourUtc:
     Type: Number
     Default: 21

@@ -80,7 +80,7 @@ case "${1:-}" in
     if [ "$llm" = groq ]; then
       read -rsp "Groq API key: " key; echo; model="llama-3.3-70b-versatile"
     fi
-    if aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null; then make_bucket=false; else make_bucket=true; fi
+    if aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then make_bucket=false; else make_bucket=true; fi
     deploy "MyIp=$ip" "AlertEmail=$email" "LlmProvider=$llm" "LlmModel=$model" "LlmApiKey=$key" \
            "CreateBucket=$make_bucket" "BucketName=$BUCKET"
     aws s3 cp "$ROOT/processing/glue_klines.py" "s3://$BUCKET/code/glue_klines.py" >/dev/null \
