@@ -82,6 +82,10 @@ def safe(fn, *args, default=None):
         return default, f"{getattr(fn, '__name__', 'data')}: {err}"
 
 
+def num(x, fmt=".3f") -> str:
+    return "—" if x is None else format(x, fmt)
+
+
 def ago_ms(ms) -> str:
     s = int(time.time() - (ms or 0) / 1000)
     return f"{s} s ago" if s < 90 else f"{s // 60} min ago" if s < 5400 else \
@@ -366,8 +370,9 @@ def view_models(df, report, threshold):
             st.markdown(ui.kpi_grid([
                 ui.kpi("Test R²", f"{v['test_r2']:.3f}", f"baseline {v['baseline_last_hour_r2']:.3f}"),
                 ui.kpi("Error vs baseline", f"−{v['improvement_vs_baseline_pct']:.1f}%",
-                       f"RMSE {v['test_rmse']:.3f} vs {v['baseline_last_hour_rmse']:.3f}", "pos"),
-                ui.kpi("Trees", str(v["best_iteration"] + 1), f"{v['test_rows']:,} test rows"),
+                       f"RMSE {num(v.get('test_rmse'))} vs {num(v.get('baseline_last_hour_rmse'))}", "pos"),
+                ui.kpi("Trees", str(v["best_iteration"] + 1),
+                       f"{v['test_rows']:,} test rows" if v.get("test_rows") else ""),
             ]), unsafe_allow_html=True)
             cmp = pd.DataFrame({"model": ["XGBoost", "Baseline: last hour"],
                                 "R²": [v["test_r2"], v["baseline_last_hour_r2"]]})
@@ -392,7 +397,8 @@ def view_models(df, report, threshold):
                        "coin-specific move) and scores how isolated each new minute is.")
             share = a.get("share_of_6sigma_moves_flagged")
             st.markdown(ui.kpi_grid([
-                ui.kpi("Alert threshold", f"{a['threshold']:.3f}", f"top {100 * (1 - a['quantile']):.2f}% of training minutes"),
+                ui.kpi("Alert threshold", f"{a['threshold']:.3f}",
+                       f"top {100 * (1 - a['quantile']):.2f}% of training minutes" if a.get("quantile") else ""),
                 ui.kpi("Alerts / day", f"{a['test_alerts_per_day_all_coins']}", "all coins, test months"),
                 ui.kpi("≥6σ moves flagged", f"{100 * share:.0f}%" if share is not None else "—",
                        "large moves with normal volume are not flagged"),
