@@ -99,10 +99,17 @@ class Models:
         out = self._invoke("volatility", [[feats[s].get(k) for k in XGB_FEATURES] for s in coins])
         if not out:
             return None
-        preds = json.loads(out)
-        preds = preds.get("predictions", preds) if isinstance(preds, dict) else preds
-        vals = [p["score"] if isinstance(p, dict) else p for p in preds]
-        return {s: round(100 * math.exp(float(v)), 3) for s, v in zip(coins, vals)}
+        try:   # JSON {"predictions": [{"score": x}, ...]} or plain text, one number per line
+            preds = json.loads(out)
+            preds = preds.get("predictions", preds) if isinstance(preds, dict) else preds
+            vals = [p["score"] if isinstance(p, dict) else p for p in preds]
+        except ValueError:
+            vals = [v for v in out.replace(",", "\n").split() if v]
+        try:
+            return {s: round(100 * math.exp(float(v)), 3) for s, v in zip(coins, vals)}
+        except (TypeError, ValueError) as e:
+            log.warning("volatility endpoint: unreadable answer %r (%s)", out[:200], e)
+            return None
 
 
 def is_abnormal(f: dict) -> bool:

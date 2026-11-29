@@ -166,3 +166,12 @@ def test_model_detector_drives_alerts(monkeypatch):
     bot.process(t0 + 199 * 60_000)
     assert len(sent) == 1 and "ETHUSDT" in sent[0][0]
     assert "isolation-forest" in sent[0][1] and "Volatility next 60 min (forecast): 0.90%" in sent[0][1]
+
+
+def test_volatility_plain_text_answer(monkeypatch):
+    import prototype.sentinel_lite as sl
+    m = sl.Models()
+    monkeypatch.setattr(m, "_invoke", lambda kind, rows: "-5.0\n-4.0\n")
+    assert m.volatility({"A": {}, "B": {}}) == {"A": round(100 * 2.718281828 ** -5, 3), "B": round(100 * 2.718281828 ** -4, 3)}
+    monkeypatch.setattr(m, "_invoke", lambda kind, rows: "<html>oops</html>")
+    assert m.volatility({"A": {}}) is None
