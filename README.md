@@ -109,6 +109,19 @@ bash infra/cloudformation/deploy.sh stop | start      # stopped = no compute cos
 bash infra/cloudformation/deploy.sh down              # delete all but the data lake
 ```
 
+Dashboard: `http://<instance public IP>:8501` (port open to the IP given to `deploy.sh up` only;
+the public IP changes at every stop/start, `deploy.sh start` prints it). It reads the DynamoDB
+serving layer (`cs-live`, `cs-alerts`, `cs-news`) that `sentinel-lite` fills every minute.
+
+Train and serve the models (the Free plan has no SageMaker training quota, so training runs on
+the instance and SageMaker serves):
+
+```bash
+docker compose run --rm --no-deps lake-sink python history/download_history.py --months 12   # once
+docker compose run --rm trainer python ml/train.py       # ~3 min, prints the serve command
+bash infra/cloudformation/deploy.sh serve s3://…/xgb/model.tar.gz s3://…/anomaly/model.tar.gz   # laptop
+```
+
 Shell on the instance: EC2 console → `cs-app` → Connect → Session Manager (no SSH key).
 First-boot log: `sudo tail /var/log/cs-bootstrap.log` (last line `BOOTSTRAP DONE`).
 Console-only step: confirm the SNS e-mail. The repository must stay public: the instance clones it.
