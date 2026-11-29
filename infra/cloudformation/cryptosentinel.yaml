@@ -55,6 +55,11 @@ Parameters:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Latest Amazon Linux 2023 image, resolved by AWS at deploy time.
+  EnableGlueEtl:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: 'Glue ETL job + daily trigger + crawler. "false" on the AWS Free plan (Glue jobs/crawlers are denied there); the Glue database and Athena work either way.'
   XgbModelDataUrl:
     Type: String
     Default: ""
@@ -73,6 +78,7 @@ Parameters:
     Description: Built-in Random Cut Forest image URI for this region (deploy.sh serve looks it up).
 
 Conditions:
+  GlueEtl: !Equals [!Ref EnableGlueEtl, "true"]
   MakeBucket: !Equals [!Ref CreateBucket, "true"]
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasXgb: !Not [!Equals [!Ref XgbModelDataUrl, ""]]
@@ -378,6 +384,7 @@ Resources:
 
   GlueEtlJob:
     Type: AWS::Glue::Job
+    Condition: GlueEtl
     Properties:
       Name: cs-raw-to-parquet
       Role: !GetAtt GlueRole.Arn
@@ -398,6 +405,7 @@ Resources:
 
   GlueDailyTrigger:
     Type: AWS::Glue::Trigger
+    Condition: GlueEtl
     Properties:
       Name: cs-daily
       Type: SCHEDULED
@@ -408,6 +416,7 @@ Resources:
 
   GlueCrawler:
     Type: AWS::Glue::Crawler
+    Condition: GlueEtl
     Properties:
       Name: cs-processed
       Role: !GetAtt GlueRole.Arn
