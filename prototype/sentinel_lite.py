@@ -152,13 +152,13 @@ def llm_explanation(ctx: dict, news: list) -> dict:
     r = requests.post(
         os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1") + "/chat/completions",
         headers={"Authorization": f"Bearer {key}"}, timeout=30,
-        json={"model": os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile"), "temperature": 0,
+        json={"model": os.environ.get("LLM_MODEL", "openai/gpt-oss-120b"), "temperature": 0,
               "response_format": {"type": "json_object"},
               "messages": [{"role": "system", "content": SYSTEM},
                            {"role": "user", "content": _prompt(ctx, news)}]})
     r.raise_for_status()
     out = validate(json.loads(r.json()["choices"][0]["message"]["content"]), news)
-    out["by"] = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+    out["by"] = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
     return out
 
 

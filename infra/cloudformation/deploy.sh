@@ -78,7 +78,7 @@ case "${1:-}" in
     model="eu.amazon.nova-lite-v1:0"; key=""
     case "$AWS_REGION" in us-*) model="us.amazon.nova-lite-v1:0" ;; esac
     if [ "$llm" = groq ]; then
-      read -rsp "Groq API key: " key; echo; model="llama-3.3-70b-versatile"
+      read -rsp "Groq API key: " key; echo; model="openai/gpt-oss-120b"
     fi
     if aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then make_bucket=false; else make_bucket=true; fi
     deploy "MyIp=$ip" "AlertEmail=$email" "LlmProvider=$llm" "LlmModel=$model" "LlmApiKey=$key" \
