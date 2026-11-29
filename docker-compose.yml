@@ -45,6 +45,10 @@ services:
     <<: *app
     command: python prototype/sentinel_lite.py
 
+  dashboard:              # http://<public IP>:8501 (security group: your IP only)
+    <<: *app
+    command: streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --browser.gatherUsageStats false
+
   trainer:                # offline training, run on demand: docker compose run --rm trainer python ml/train.py
     build: {context: ., dockerfile: Dockerfile.train}
     profiles: [train]     # not started by "docker compose up"

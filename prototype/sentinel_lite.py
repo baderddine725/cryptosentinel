@@ -26,6 +26,7 @@ import pandas as pd
 import requests
 
 from common.config import BINANCE_REST, KAFKA, SYMBOLS, TOPIC_KLINES, TOPIC_NEWS
+from common import serving
 from common.notify import notify
 from common.storage import put_bytes
 from processing.features import BAR_COLS, compute_features, fill_gaps
@@ -241,6 +242,20 @@ def risk_level(ctx: dict, cause: str) -> str:
     return "low"
 
 
+def live_row(s: str, minute_ms: int, frame: pd.DataFrame, f: dict, scores, vols) -> dict:
+    """What the dashboard shows for one coin and one minute (DynamoDB cs-live)."""
+    close = frame["close"]
+    return {"symbol": s, "minute": int(minute_ms), "price": float(close.iloc[-1]),
+            "move_1m_pct": pct(close.iloc[-1], close.iloc[-2]) if len(close) > 1 else 0.0,
+            "move_15m_pct": pct(close.iloc[-1], close.iloc[-16]) if len(close) > 16 else 0.0,
+            "ret_z": _v(f.get("ret_z")), "volume_z": _v(f.get("volume_z")), "idio_z": _v(f.get("idio_z")),
+            "vol_last_60m_pct": round(100 * _v(f.get("rv_60m")), 4),
+            "detector": "model" if scores else "rule",
+            "anomaly_score": scores[s]["score"] if scores else None,
+            "anomaly": bool(scores[s]["anomaly"]) if scores else is_abnormal(f),
+            "forecast_vol_60m_pct": vols.get(s) if vols else None}
+
+
 # ---------------------------------------------------------------- the service
 class SentinelLite:
     def __init__(self, test_alert: str | None = None):
@@ -277,6 +292,7 @@ class SentinelLite:
         log.info("minute %s | biggest move %s ret_z=%.1f | detector=%s%s", pd.Timestamp(minute_ms, unit="ms"),
                  top, _v(feats[top].get("ret_z")), "model" if scores else "rule",
                  f" top score {max(scores.items(), key=lambda kv: kv[1]['score'])}" if scores else "")
+        serving.write_live([live_row(s, minute_ms, frames[s], f, scores, vols) for s, f in feats.items()])
         for s, f in feats.items():
             forced = self.test_alert == s
             abnormal = scores[s]["anomaly"] if scores else is_abnormal(f)
@@ -304,6 +320,7 @@ class SentinelLite:
         now = datetime.now(timezone.utc)
         where = put_bytes(f"alerts/dt={now:%Y-%m-%d}/{record['alert_id']}.json",
                           json.dumps(record, indent=1, default=float).encode())
+        serving.write_alert(record)
         body = (f"{ctx['minute_utc']} UTC  {s}  {ctx['move_1m_pct']:+.2f}% in 1 min "
                 f"({ctx['ret_z']:+.1f} sigma), {ctx['move_15m_pct']:+.2f}% in 15 min\n"
                 f"Detected by: {ctx.get('detector', 'rule')}"
@@ -329,6 +346,7 @@ class SentinelLite:
                 d = json.loads(msg.value())
                 if msg.topic() == TOPIC_NEWS:
                     self.news.append(d)
+                    serving.write_news(d)
                 else:
                     s, t = d["symbol"], d["open_time_ms"]
                     if s in self.bars and (not self.bars[s] or t > self.bars[s][-1][0]):
