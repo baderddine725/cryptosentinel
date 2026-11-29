@@ -46,6 +46,65 @@ def _v(x) -> float:
     return x if math.isfinite(x) else 0.0
 
 
+class Models:
+    """The two SageMaker endpoints (ml/train.py -> deploy.sh serve), one call each per minute
+    with one CSV row per coin. Any failure (endpoint not deployed yet, cold start timeout...)
+    -> None, and that endpoint is left alone for 10 minutes: the caller falls back to the rule."""
+
+    def __init__(self):
+        self.endpoints = {"anomaly": os.environ.get("ANOMALY_ENDPOINT", ""),
+                          "volatility": os.environ.get("XGB_ENDPOINT", "")}
+        self.paused_until = {}
+        self._client = None
+
+    @staticmethod
+    def csv(rows: list[list]) -> str:
+        """Missing / NaN / inf -> empty field (both containers read it as 'missing')."""
+        def cell(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return ""
+            return repr(v) if math.isfinite(v) else ""
+        return "\n".join(",".join(cell(v) for v in r) for r in rows)
+
+    def _invoke(self, kind: str, rows: list[list]):
+        name = self.endpoints[kind]
+        if not name or time.time() < self.paused_until.get(kind, 0):
+            return None
+        try:
+            if self._client is None:
+                import boto3
+                from botocore.config import Config
+                self._client = boto3.client("sagemaker-runtime",
+                                            config=Config(read_timeout=20, retries={"max_attempts": 1}))
+            r = self._client.invoke_endpoint(EndpointName=name, ContentType="text/csv",
+                                             Accept="application/json", Body=self.csv(rows))
+            return r["Body"].read().decode()
+        except Exception as e:
+            self.paused_until[kind] = time.time() + 600
+            log.warning("%s endpoint %s unavailable (%s): rule-based fallback for 10 min", kind, name, e)
+            return None
+
+    def anomaly(self, feats: dict) -> dict | None:
+        from processing.features import RCF_FEATURES
+        coins = list(feats)
+        out = self._invoke("anomaly", [[feats[s].get(k) for k in RCF_FEATURES] for s in coins])
+        return dict(zip(coins, json.loads(out))) if out else None
+
+    def volatility(self, feats: dict) -> dict | None:
+        """Forecast realized volatility of the next 60 min, in % (the model predicts its log)."""
+        from processing.features import XGB_FEATURES
+        coins = list(feats)
+        out = self._invoke("volatility", [[feats[s].get(k) for k in XGB_FEATURES] for s in coins])
+        if not out:
+            return None
+        preds = json.loads(out)
+        preds = preds.get("predictions", preds) if isinstance(preds, dict) else preds
+        vals = [p["score"] if isinstance(p, dict) else p for p in preds]
+        return {s: round(100 * math.exp(float(v)), 3) for s, v in zip(coins, vals)}
+
+
 def is_abnormal(f: dict) -> bool:
     rz, vz = abs(_v(f.get("ret_z"))), _v(f.get("volume_z"))
     return rz >= RET_Z_ALONE or (rz >= RET_Z and vz >= VOL_Z)
@@ -167,7 +226,10 @@ def risk_level(ctx: dict, cause: str) -> str:
     m, rz = abs(ctx["move_15m_pct"]), abs(ctx["ret_z"])
     if cause == "possible manipulation" or m >= 5 or rz >= 10:
         return "high"
-    if m >= 2 or rz >= 6:
+    # the volatility model expects the next hour to be at least twice as agitated as the last one
+    fv, lv = ctx.get("forecast_vol_60m_pct"), ctx.get("vol_last_60m_pct")
+    turbulent = fv is not None and lv and fv >= 2 * lv and fv >= 1.0
+    if m >= 2 or rz >= 6 or turbulent:
         return "medium"
     return "low"
 
@@ -180,6 +242,7 @@ class SentinelLite:
         self.news = deque(maxlen=1000)
         self.last_alert: dict[str, int] = {}
         self.test_alert = test_alert.upper() if test_alert else None
+        self.models = Models()
 
     def warm_up(self):
         end = int(time.time() // 60 * 60_000)
@@ -201,19 +264,27 @@ class SentinelLite:
         frames = {s: self.frame(s) for s in SYMBOLS if len(self.bars[s]) > 60}
         mkt = pd.DataFrame({s: np.log(f["close"]).diff() for s, f in frames.items()}).mean(axis=1)
         feats = {s: compute_features(f, mkt).iloc[-1].to_dict() for s, f in frames.items()}
+        scores = self.models.anomaly(feats)          # None -> rule-based detection this minute
+        vols = self.models.volatility(feats)
         top = max(feats, key=lambda s: abs(_v(feats[s].get("ret_z"))))
-        log.info("minute %s | biggest move %s ret_z=%.1f", pd.Timestamp(minute_ms, unit="ms"),
-                 top, _v(feats[top].get("ret_z")))
+        log.info("minute %s | biggest move %s ret_z=%.1f | detector=%s%s", pd.Timestamp(minute_ms, unit="ms"),
+                 top, _v(feats[top].get("ret_z")), "model" if scores else "rule",
+                 f" top score {max(scores.items(), key=lambda kv: kv[1]['score'])}" if scores else "")
         for s, f in feats.items():
             forced = self.test_alert == s
-            if (forced or is_abnormal(f)) and minute_ms - self.last_alert.get(s, 0) >= COOLDOWN_MS:
+            abnormal = scores[s]["anomaly"] if scores else is_abnormal(f)
+            if (forced or abnormal) and minute_ms - self.last_alert.get(s, 0) >= COOLDOWN_MS:
                 self.last_alert[s] = minute_ms
                 self.test_alert = None if forced else self.test_alert
-                self.alert(s, minute_ms, frames, f, forced)
+                model = {"detector": "isolation-forest (SageMaker cs-anomaly)" if scores else "rule",
+                         "anomaly_score": scores[s]["score"] if scores else None,
+                         "forecast_vol_60m_pct": vols.get(s) if vols else None,
+                         "vol_last_60m_pct": round(100 * _v(f.get("rv_60m")), 3)}
+                self.alert(s, minute_ms, frames, f, forced, model)
 
-    def alert(self, s, minute_ms, frames, feats, forced):
+    def alert(self, s, minute_ms, frames, feats, forced, model=None):
         t0 = time.time()
-        ctx = build_context(s, frames, feats)
+        ctx = {**build_context(s, frames, feats), **(model or {})}
         news = news_before(list(self.news), s, minute_ms)
         try:
             x = llm_explanation(ctx, news)
@@ -228,7 +299,12 @@ class SentinelLite:
                           json.dumps(record, indent=1, default=float).encode())
         body = (f"{ctx['minute_utc']} UTC  {s}  {ctx['move_1m_pct']:+.2f}% in 1 min "
                 f"({ctx['ret_z']:+.1f} sigma), {ctx['move_15m_pct']:+.2f}% in 15 min\n"
-                f"Cause: {x['cause']} (confidence {x['confidence']}, by {x['by']})\n\n{x['summary']}\n\n"
+                f"Detected by: {ctx.get('detector', 'rule')}"
+                + (f" (score {ctx['anomaly_score']})" if ctx.get("anomaly_score") is not None else "") + "\n"
+                + (f"Volatility next 60 min (forecast): {ctx['forecast_vol_60m_pct']:.2f}% "
+                   f"vs {ctx['vol_last_60m_pct']:.2f}% over the last 60 min\n"
+                   if ctx.get("forecast_vol_60m_pct") is not None else "")
+                + f"Cause: {x['cause']} (confidence {x['confidence']}, by {x['by']})\n\n{x['summary']}\n\n"
                 "Sources:\n" + ("\n".join(x["evidence_urls"]) or "none") + f"\n\nRecord: {where}")
         tag = "[TEST] " if forced else ""
         notify(f"{tag}CryptoSentinel: {s} {risk.upper()} risk - {x['cause']}", body)

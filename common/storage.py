@@ -37,6 +37,30 @@ def put_bytes(key: str, body: bytes) -> str:
     return str(path)
 
 
+def get_bytes(key: str) -> bytes:
+    """Read one object/file (FileNotFoundError / botocore NoSuchKey if missing)."""
+    if BACKEND == "s3":
+        return _client().get_object(Bucket=os.environ["BUCKET"], Key=key)["Body"].read()
+    return (LOCAL_ROOT / key).read_bytes()
+
+
+def list_keys(prefix: str) -> list[str]:
+    """All keys under a prefix, sorted."""
+    if BACKEND == "s3":
+        keys, kw = [], {"Bucket": os.environ["BUCKET"], "Prefix": prefix}
+        while True:
+            page = _client().list_objects_v2(**kw)
+            keys += [o["Key"] for o in page.get("Contents", [])]
+            if not page.get("IsTruncated"):
+                return sorted(keys)
+            kw["ContinuationToken"] = page["NextContinuationToken"]
+    root = LOCAL_ROOT / prefix
+    base = root if root.is_dir() else root.parent
+    return sorted(str(p.relative_to(LOCAL_ROOT)).replace("\\", "/")
+                  for p in base.rglob("*") if p.is_file()
+                  and str(p.relative_to(LOCAL_ROOT)).replace("\\", "/").startswith(prefix))
+
+
 def exists(key: str) -> bool:
     if BACKEND == "s3":
         from botocore.exceptions import ClientError

@@ -44,3 +44,11 @@ services:
   sentinel-lite:          # simplest end-to-end prototype (rule detector + LLM explanation)
     <<: *app
     command: python prototype/sentinel_lite.py
+
+  trainer:                # offline training, run on demand: docker compose run --rm trainer python ml/train.py
+    build: {context: ., dockerfile: Dockerfile.train}
+    profiles: [train]     # not started by "docker compose up"
+    network_mode: host
+    env_file: .env
+    volumes:
+      - ./data:/app/data

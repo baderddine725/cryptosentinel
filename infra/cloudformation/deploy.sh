@@ -5,7 +5,7 @@
 #   bash infra/cloudformation/deploy.sh up            create or update the stack
 #   bash infra/cloudformation/deploy.sh status        what is deployed, instance state, links
 #   bash infra/cloudformation/deploy.sh stop | start  stop / start the EC2 instance (stopped = no compute cost)
-#   bash infra/cloudformation/deploy.sh serve <xgb_model_s3> [<rcf_model_s3>]   trained models -> endpoints
+#   bash infra/cloudformation/deploy.sh serve <xgb_model_s3> <anomaly_model_s3>  trained models -> endpoints
 #   bash infra/cloudformation/deploy.sh unserve       remove the endpoints (keeps everything else)
 #   bash infra/cloudformation/deploy.sh down          delete everything except the S3 data lake
 #
@@ -37,18 +37,20 @@ deploy() {  # "Key=Value" overrides; on an update, parameters not listed keep th
     || die "deployment failed: CloudFormation console -> $STACK -> Events shows the failing resource"
 }
 
-# Built-in SageMaker algorithm images live in a per-region AWS account.
-algo_image() {  # $1 = xgboost | randomcutforest
-  local acct
-  case "$1:$AWS_REGION" in
-    xgboost:eu-north-1) acct=662702820516 ;;   xgboost:us-east-1) acct=683313688378 ;;
-    xgboost:eu-west-1)  acct=141502667606 ;;   xgboost:eu-central-1) acct=492215442770 ;;
-    randomcutforest:eu-north-1) acct=669576153137 ;; randomcutforest:us-east-1) acct=382416733822 ;;
-    randomcutforest:eu-west-1)  acct=438346466558 ;; randomcutforest:eu-central-1) acct=664544806723 ;;
-    *) die "no image account known for $1 in $AWS_REGION: set XGB_IMAGE / RCF_IMAGE" ;;
+# SageMaker's XGBoost and scikit-learn images live in a per-region AWS account
+# (the same one for both). Versions must match requirements-train.txt.
+image_account() {
+  case "$AWS_REGION" in
+    eu-north-1) echo 662702820516 ;;  us-east-1) echo 683313688378 ;;
+    eu-west-1)  echo 141502667606 ;;  eu-central-1) echo 492215442770 ;;
+    *) echo "" ;;
   esac
+}
+algo_image() {  # $1 = xgboost | sklearn
+  local acct; acct=$(image_account)
+  [ -n "$acct" ] || return 0
   [ "$1" = xgboost ] && echo "$acct.dkr.ecr.$AWS_REGION.amazonaws.com/sagemaker-xgboost:1.7-1" \
-                     || echo "$acct.dkr.ecr.$AWS_REGION.amazonaws.com/randomcutforest:1"
+                     || echo "$acct.dkr.ecr.$AWS_REGION.amazonaws.com/sagemaker-scikit-learn:1.2-1-cpu-py3"
 }
 
 budget() {  # $1 = e-mail. Monthly $50 budget, e-mails at $10/$25/$40 actual + forecast > $50.
@@ -107,12 +109,13 @@ case "${1:-}" in
          echo "shell: $(out Shell)" ;;
 
   serve)
-    [ -n "${2:-}" ] || die "usage: deploy.sh serve s3://.../xgb/model.tar.gz [s3://.../rcf/model.tar.gz]"
-    xgb_img=${XGB_IMAGE:-$(algo_image xgboost)}; rcf_img=${RCF_IMAGE:-$(algo_image randomcutforest)}
-    [ -n "$xgb_img" ] && [ -n "$rcf_img" ] || die "set XGB_IMAGE / RCF_IMAGE for $AWS_REGION"
-    deploy "XgbModelDataUrl=$2" "RcfModelDataUrl=${3:-}" "XgbImage=$xgb_img" "RcfImage=$rcf_img" ;;
+    [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "usage: deploy.sh serve s3://.../xgb/model.tar.gz s3://.../anomaly/model.tar.gz  (printed by ml/train.py)"
+    xgb_img=${XGB_IMAGE:-$(algo_image xgboost)}; sk_img=${ANOMALY_IMAGE:-$(algo_image sklearn)}
+    [ -n "$xgb_img" ] && [ -n "$sk_img" ] || die "set XGB_IMAGE / ANOMALY_IMAGE for $AWS_REGION"
+    deploy "XgbModelDataUrl=$2" "AnomalyModelDataUrl=$3" "XgbImage=$xgb_img" "AnomalyImage=$sk_img"
+    echo "Endpoints cs-xgb + cs-anomaly: serverless, billed per request." ;;
 
-  unserve) deploy "XgbModelDataUrl=" "RcfModelDataUrl=" ;;
+  unserve) deploy "XgbModelDataUrl=" "AnomalyModelDataUrl=" ;;
 
   down)
     read -rp "Delete the whole stack (the S3 data lake s3://$BUCKET is KEPT)? type yes: " ok

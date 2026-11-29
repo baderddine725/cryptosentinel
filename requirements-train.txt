@@ -1,0 +1,11 @@
+# Training image (Dockerfile.train). Versions MATCH the SageMaker serving containers:
+#   sagemaker-scikit-learn:1.2-1  -> scikit-learn 1.2.x (Python 3.9)
+#   sagemaker-xgboost:1.7-1       -> XGBoost 1.7.x
+# A model saved by a newer version may fail to load in those containers.
+scikit-learn==1.2.2
+xgboost==1.7.6
+joblib==1.3.2
+numpy==1.24.4
+pandas==2.0.3
+boto3>=1.34
+pytest>=8

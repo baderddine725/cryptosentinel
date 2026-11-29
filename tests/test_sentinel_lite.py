@@ -102,3 +102,67 @@ def test_whole_chain_on_a_spike(monkeypatch):
     assert "BTCUSDT" in subject and "possible manipulation" in subject   # coin-specific, no news
     assert "HIGH" in subject
     assert saved and saved[0].startswith("alerts/dt=")
+
+
+def test_models_csv_and_parsing(monkeypatch):
+    import prototype.sentinel_lite as sl
+    assert sl.Models.csv([[1.5, None, float("nan"), "x", float("inf"), 2]]) == "1.5,,,,,2.0"
+    m = sl.Models()
+    m.endpoints = {"anomaly": "cs-anomaly", "volatility": "cs-xgb"}
+    answers = {"anomaly": '[{"score": 0.71, "anomaly": true}, {"score": 0.41, "anomaly": false}]',
+               "volatility": '{"predictions": [{"score": -4.0}, {"score": -5.0}]}'}
+    monkeypatch.setattr(m, "_invoke", lambda kind, rows: answers[kind])
+    feats = {"BTCUSDT": {"ret_z": 9.0}, "ETHUSDT": {"ret_z": 0.1}}
+    assert m.anomaly(feats)["BTCUSDT"] == {"score": 0.71, "anomaly": True}
+    vols = m.volatility(feats)
+    assert vols["BTCUSDT"] == round(100 * 2.718281828 ** -4.0, 3) and vols["BTCUSDT"] > vols["ETHUSDT"]
+
+
+def test_endpoint_failure_pauses_and_falls_back(monkeypatch):
+    import prototype.sentinel_lite as sl
+    m = sl.Models()
+    m.endpoints = {"anomaly": "cs-anomaly", "volatility": ""}
+
+    class Broken:
+        calls = 0
+        def invoke_endpoint(self, **kw):
+            Broken.calls += 1
+            raise RuntimeError("Endpoint cs-anomaly not found")
+
+    m._client = Broken()
+    assert m.anomaly({"BTCUSDT": {}}) is None and m.anomaly({"BTCUSDT": {}}) is None
+    assert Broken.calls == 1                      # paused after the first failure
+    assert m.volatility({"BTCUSDT": {}}) is None  # not configured -> no call at all
+
+
+def test_volatility_forecast_raises_risk():
+    calm = {**ctx(move15=-0.5, rz=-4), "forecast_vol_60m_pct": 1.2, "vol_last_60m_pct": 0.4}
+    assert risk_level(calm, "unexplained") == "medium"
+    assert risk_level({**calm, "forecast_vol_60m_pct": 0.5}, "unexplained") == "low"
+
+
+def test_model_detector_drives_alerts(monkeypatch):
+    """With the endpoints up, the model decides: a flagged calm coin alerts, an unflagged spike does not."""
+    import numpy as np
+    import prototype.sentinel_lite as sl
+
+    sent = []
+    monkeypatch.setattr(sl, "notify", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(sl, "put_bytes", lambda key, body: f"lake/{key}")
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    bot = sl.SentinelLite()
+    monkeypatch.setattr(bot.models, "anomaly", lambda feats: {
+        s: {"score": 0.8 if s == "ETHUSDT" else 0.4, "anomaly": s == "ETHUSDT"} for s in feats})
+    monkeypatch.setattr(bot.models, "volatility", lambda feats: {s: 0.9 for s in feats})
+    rng = np.random.default_rng(1)
+    t0 = 1_763_600_000_000 // 60_000 * 60_000
+    for s in ("BTCUSDT", "ETHUSDT"):
+        price = 100.0
+        for i in range(200):
+            price *= float(np.exp(rng.normal(0, 1e-3)))
+            if s == "BTCUSDT" and i == 199:
+                price *= 0.96                     # big BTC move, but the model says normal
+            bot.bars[s].append((t0 + i * 60_000, price, price * 1.0005, price * 0.9995, price, 10.0, 50.0, 5.0))
+    bot.process(t0 + 199 * 60_000)
+    assert len(sent) == 1 and "ETHUSDT" in sent[0][0]
+    assert "isolation-forest" in sent[0][1] and "Volatility next 60 min (forecast): 0.90%" in sent[0][1]

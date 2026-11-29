@@ -65,25 +65,25 @@ Parameters:
     Type: String
     Default: ""
     Description: s3://.../model.tar.gz of the trained XGBoost model. Empty = no endpoint yet.
-  RcfModelDataUrl:
+  AnomalyModelDataUrl:
     Type: String
     Default: ""
-    Description: s3://.../model.tar.gz of the trained Random Cut Forest. Empty = no endpoint yet.
+    Description: s3://.../model.tar.gz of the trained Isolation Forest (ml/train.py). Empty = no endpoint yet.
   XgbImage:
     Type: String
     Default: ""
     Description: Built-in XGBoost image URI for this region (deploy.sh serve looks it up).
-  RcfImage:
+  AnomalyImage:
     Type: String
     Default: ""
-    Description: Built-in Random Cut Forest image URI for this region (deploy.sh serve looks it up).
+    Description: SageMaker scikit-learn 1.2 image URI for this region (deploy.sh serve looks it up).
 
 Conditions:
   GlueEtl: !Equals [!Ref EnableGlueEtl, "true"]
   MakeBucket: !Equals [!Ref CreateBucket, "true"]
   HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   HasXgb: !Not [!Equals [!Ref XgbModelDataUrl, ""]]
-  HasRcf: !Not [!Equals [!Ref RcfModelDataUrl, ""]]
+  HasAnomaly: !Not [!Equals [!Ref AnomalyModelDataUrl, ""]]
 
 Resources:
   # ------------------------------------------------------------------ 1. storage
@@ -340,7 +340,7 @@ Resources:
           LLM_API_KEY=${LlmApiKey}
           LLM_BASE_URL=https://api.groq.com/openai/v1
           XGB_ENDPOINT=cs-xgb
-          RCF_ENDPOINT=cs-rcf
+          ANOMALY_ENDPOINT=cs-anomaly
           EOF
           sed -i 's/^ *//' .env
           chmod 600 .env
@@ -469,30 +469,34 @@ Resources:
       EndpointName: cs-xgb
       EndpointConfigName: !GetAtt XgbEndpointConfig.EndpointConfigName
 
-  RcfModel:
+  AnomalyModel:                  # Isolation Forest trained offline (Free plan: training quota 0)
     Type: AWS::SageMaker::Model
-    Condition: HasRcf
+    Condition: HasAnomaly
     Properties:
       ExecutionRoleArn: !GetAtt SageMakerRole.Arn
       PrimaryContainer:
-        Image: !Ref RcfImage
-        ModelDataUrl: !Ref RcfModelDataUrl
+        Image: !Ref AnomalyImage
+        ModelDataUrl: !Ref AnomalyModelDataUrl
+        Environment:                # handlers shipped inside model.tar.gz (ml/serving/inference.py)
+          SAGEMAKER_PROGRAM: inference.py
+          SAGEMAKER_SUBMIT_DIRECTORY: /opt/ml/model/code
+          SAGEMAKER_CONTAINER_LOG_LEVEL: "20"
 
-  RcfEndpointConfig:
+  AnomalyEndpointConfig:
     Type: AWS::SageMaker::EndpointConfig
-    Condition: HasRcf
+    Condition: HasAnomaly
     Properties:
       ProductionVariants:
-        - ModelName: !GetAtt RcfModel.ModelName
+        - ModelName: !GetAtt AnomalyModel.ModelName
           VariantName: AllTraffic
           ServerlessConfig: {MemorySizeInMB: 2048, MaxConcurrency: 2}
 
-  RcfEndpoint:
+  AnomalyEndpoint:
     Type: AWS::SageMaker::Endpoint
-    Condition: HasRcf
+    Condition: HasAnomaly
     Properties:
-      EndpointName: cs-rcf
-      EndpointConfigName: !GetAtt RcfEndpointConfig.EndpointConfigName
+      EndpointName: cs-anomaly
+      EndpointConfigName: !GetAtt AnomalyEndpointConfig.EndpointConfigName
 
   # ------------------------------------------------------------------ 7. monitoring
   Dashboard:
@@ -502,7 +506,7 @@ Resources:
       DashboardBody: !Sub |
         {"widgets": [
           {"type": "text", "x": 0, "y": 0, "width": 24, "height": 5, "properties": {"markdown":
-            "# CryptoSentinel - live architecture\n**Binance + news** -> **Kafka on EC2** (${AppInstance}) -> **S3 lake** (${BucketName}) -> **Glue / Athena** -> **features** -> **SageMaker** (cs-rcf, cs-xgb) -> **Bedrock LLM explanation** (${LlmModel}) -> **SNS** e-mail + **DynamoDB** cs-alerts\n\nShell: EC2 console -> cs-app -> Connect -> Session Manager. The instance stops itself daily at ${AutoStopHourUtc}:00 UTC."}},
+            "# CryptoSentinel - live architecture\n**Binance + news** -> **Kafka on EC2** (${AppInstance}) -> **S3 lake** (${BucketName}) -> **Athena** -> **features** -> **SageMaker** (cs-anomaly: Isolation Forest, cs-xgb: volatility) -> **LLM explanation** (${LlmProvider}: ${LlmModel}) -> **SNS** e-mail + **DynamoDB** cs-alerts\n\nShell: EC2 console -> cs-app -> Connect -> Session Manager. The instance stops itself daily at ${AutoStopHourUtc}:00 UTC."}},
           {"type": "metric", "x": 0, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - CPU % (Kafka + services)", "region": "${AWS::Region}", "stat": "Average", "period": 300,
             "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${AppInstance}"]]}},
           {"type": "metric", "x": 12, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - network in (live market data)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
@@ -512,7 +516,7 @@ Resources:
           {"type": "metric", "x": 12, "y": 11, "width": 12, "height": 6, "properties": {"title": "SNS - alerts published", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
             "metrics": [["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "cs-alerts"]]}},
           {"type": "metric", "x": 0, "y": 17, "width": 12, "height": 6, "properties": {"title": "SageMaker - model invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
-            "metrics": [["AWS/SageMaker", "Invocations", "EndpointName", "cs-rcf", "VariantName", "AllTraffic"], ["...", "cs-xgb", ".", "."]]}},
+            "metrics": [["AWS/SageMaker", "Invocations", "EndpointName", "cs-anomaly", "VariantName", "AllTraffic"], ["...", "cs-xgb", ".", "."]]}},
           {"type": "metric", "x": 12, "y": 17, "width": 12, "height": 6, "properties": {"title": "S3 data lake - objects (daily)", "region": "${AWS::Region}", "stat": "Average", "period": 86400,
             "metrics": [["AWS/S3", "NumberOfObjects", "BucketName", "${BucketName}", "StorageType", "AllStorageTypes"]]}}
         ]}
