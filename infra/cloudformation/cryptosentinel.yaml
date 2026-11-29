@@ -1,0 +1,525 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CryptoSentinel - the whole platform in one stack (standard AWS account): S3 data lake,
+  Kafka streaming pipeline on EC2 (Session Manager, no SSH key), Glue ETL + Athena, DynamoDB
+  serving tables, SNS alerts, Bedrock LLM explanations, SageMaker serverless endpoints (once
+  models are trained), CloudWatch dashboard, AWS Budgets alerts and a daily auto-stop.
+
+Parameters:
+  BucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Data-lake bucket (globally unique; deploy.sh uses cryptosentinel-<account>-<region>). Kept when the stack is deleted.
+  CreateBucket:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: '"false" if the bucket already exists (e.g. after deleting and recreating the stack).'
+  MyIp:
+    Type: String
+    AllowedPattern: '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$'
+    Description: Your laptop public IP in CIDR form, e.g. 196.203.181.122/32 (dashboard access only).
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: E-mail that receives the alerts and the budget warnings (empty = none).
+  LlmProvider:
+    Type: String
+    AllowedValues: [bedrock, groq, none]
+    Default: bedrock
+    Description: bedrock = Amazon Nova via the instance role (no key) | groq = needs LlmApiKey | none = rules.
+  LlmModel:
+    Type: String
+    Default: eu.amazon.nova-lite-v1:0
+    Description: Bedrock model or inference-profile id (or the Groq model name when LlmProvider=groq).
+  LlmApiKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: Only for LlmProvider=groq.
+  RepoUrl:
+    Type: String
+    Default: https://github.com/baderddine725/cryptosentinel.git
+    Description: Public Git repository with the application code.
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+  AutoStopHourUtc:
+    Type: Number
+    Default: 21
+    MinValue: 0
+    MaxValue: 23
+    Description: The instance stops itself every day at this hour (UTC). 21 = 22:00 in Tunis.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 image, resolved by AWS at deploy time.
+  XgbModelDataUrl:
+    Type: String
+    Default: ""
+    Description: s3://.../model.tar.gz of the trained XGBoost model. Empty = no endpoint yet.
+  RcfModelDataUrl:
+    Type: String
+    Default: ""
+    Description: s3://.../model.tar.gz of the trained Random Cut Forest. Empty = no endpoint yet.
+  XgbImage:
+    Type: String
+    Default: ""
+    Description: Built-in XGBoost image URI for this region (deploy.sh serve looks it up).
+  RcfImage:
+    Type: String
+    Default: ""
+    Description: Built-in Random Cut Forest image URI for this region (deploy.sh serve looks it up).
+
+Conditions:
+  MakeBucket: !Equals [!Ref CreateBucket, "true"]
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasXgb: !Not [!Equals [!Ref XgbModelDataUrl, ""]]
+  HasRcf: !Not [!Equals [!Ref RcfModelDataUrl, ""]]
+
+Resources:
+  # ------------------------------------------------------------------ 1. storage
+  DataLake:
+    Type: AWS::S3::Bucket
+    Condition: MakeBucket
+    DeletionPolicy: Retain          # the data survives "delete stack"
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-live-raw-candles
+            Status: Enabled
+            Prefix: raw/prices.klines/
+            ExpirationInDays: 60
+          - Id: expire-athena-results
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 7
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: data-lake}
+
+  LiveTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: cs-live
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: symbol, AttributeType: S}
+        - {AttributeName: minute, AttributeType: N}
+      KeySchema:
+        - {AttributeName: symbol, KeyType: HASH}
+        - {AttributeName: minute, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: serving}
+
+  NewsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: cs-news
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: coin, AttributeType: S}
+        - {AttributeName: ts_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: coin, KeyType: HASH}
+        - {AttributeName: ts_id, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: serving}
+
+  AlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: cs-alerts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: alert_id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: alert_id, KeyType: HASH}
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: serving}
+
+  # ------------------------------------------------------------------ 2. alerting
+  # (the AWS Budgets alert is created by deploy.sh: Budgets is not a CloudFormation type in every region)
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: cs-alerts
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: alerting}
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ------------------------------------------------------------------ 3. IAM (least privilege, scoped to this stack)
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CryptoSentinel EC2 - pipeline services (S3 lake, DynamoDB, SNS, Bedrock) + Session Manager
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore    # browser shell, no SSH key
+      Policies:
+        - PolicyName: cryptosentinel-app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub arn:aws:s3:::${BucketName}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:aws:s3:::${BucketName}/*
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem,
+                         dynamodb:Query, dynamodb:Scan, dynamodb:BatchWriteItem, dynamodb:BatchGetItem,
+                         dynamodb:DescribeTable]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/cs-*
+              - Effect: Allow
+                Action: [sns:Publish]
+                Resource: !Ref AlertTopic
+              - Effect: Allow      # cross-region inference: the eu.* profile routes to other EU regions
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - arn:aws:bedrock:*::foundation-model/*
+                  - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
+              - Effect: Allow
+                Action: [sagemaker:InvokeEndpoint]
+                Resource: !Sub arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/cs-*
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CryptoSentinel Glue ETL job + crawler
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: glue.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: cryptosentinel-lake
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub arn:aws:s3:::${BucketName}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:aws:s3:::${BucketName}/*
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: CryptoSentinel SageMaker - processing/training jobs and serverless endpoints
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: sagemaker.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: cryptosentinel-ml
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub arn:aws:s3:::${BucketName}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::${BucketName}/*
+              - Effect: Allow      # pull the built-in algorithm images
+                Action: [ecr:GetAuthorizationToken, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer,
+                         ecr:BatchCheckLayerAvailability]
+                Resource: "*"
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents,
+                         logs:DescribeLogStreams, cloudwatch:PutMetricData]
+                Resource: "*"
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+
+  # ------------------------------------------------------------------ 4. compute + streaming pipeline
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: CryptoSentinel - dashboard from one IP only (shell access via Session Manager)
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8501, ToPort: 8501, CidrIp: !Ref MyIp, Description: Streamlit dashboard}
+      Tags:
+        - {Key: project, Value: cryptosentinel}
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds: [!GetAtt AppSecurityGroup.GroupId]
+      InstanceInitiatedShutdownBehavior: stop     # the daily auto-stop STOPS (does not delete)
+      MetadataOptions:
+        HttpTokens: required                      # IMDSv2 only
+        HttpPutResponseHopLimit: 2                # containers can reach the instance role
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 30, VolumeType: gp3, DeleteOnTermination: true, Encrypted: true}
+      Tags:
+        - {Key: Name, Value: cs-app}
+        - {Key: project, Value: cryptosentinel}
+        - {Key: layer, Value: compute}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # Runs once, at the first boot. Log: /var/log/cs-bootstrap.log
+          exec > /var/log/cs-bootstrap.log 2>&1
+          set -x
+          # 1. Docker + Compose
+          dnf install -y docker git
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+          usermod -aG docker ssm-user 2>/dev/null || true
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -sSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          # 2. Application code + settings (wired to the resources of this stack)
+          git clone ${RepoUrl} /home/ec2-user/cryptosentinel
+          cd /home/ec2-user/cryptosentinel
+          cat > .env <<'EOF'
+          MODE=aws
+          SYMBOLS=btcusdt,ethusdt,solusdt,bnbusdt,xrpusdt,dogeusdt,adausdt,avaxusdt,linkusdt,pepeusdt
+          KAFKA=localhost:9092
+          AWS_DEFAULT_REGION=${AWS::Region}
+          STORAGE=s3
+          BUCKET=${BucketName}
+          NOTIFY=sns
+          SNS_TOPIC_ARN=${AlertTopic}
+          LLM_PROVIDER=${LlmProvider}
+          LLM_MODEL=${LlmModel}
+          LLM_API_KEY=${LlmApiKey}
+          LLM_BASE_URL=https://api.groq.com/openai/v1
+          XGB_ENDPOINT=cs-xgb
+          RCF_ENDPOINT=cs-rcf
+          EOF
+          sed -i 's/^ *//' .env
+          chmod 600 .env
+          chown -R ec2-user:ec2-user /home/ec2-user/cryptosentinel
+          # 3. Start the pipeline now, and at every boot
+          cat > /etc/systemd/system/cryptosentinel.service <<'EOF'
+          [Unit]
+          Description=CryptoSentinel stack
+          After=docker.service network-online.target
+          Requires=docker.service
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          WorkingDirectory=/home/ec2-user/cryptosentinel
+          ExecStart=/usr/bin/docker compose up -d
+          ExecStop=/usr/bin/docker compose stop
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          sed -i 's/^ *//' /etc/systemd/system/cryptosentinel.service
+          docker compose build
+          systemctl daemon-reload
+          systemctl enable --now cryptosentinel.service
+          for i in $(seq 1 30); do
+            docker compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list && break
+            sleep 5
+          done
+          bash infra/create_topics.sh
+          # 4. Budget guard: stop the instance every day at ${AutoStopHourUtc}:00 UTC
+          printf '[Service]\nType=oneshot\nExecStart=/usr/sbin/shutdown -h now\n' \
+            > /etc/systemd/system/cs-autostop.service
+          printf '[Timer]\nOnCalendar=*-*-* ${AutoStopHourUtc}:00:00 UTC\n[Install]\nWantedBy=timers.target\n' \
+            > /etc/systemd/system/cs-autostop.timer
+          systemctl daemon-reload
+          systemctl enable --now cs-autostop.timer
+          echo "BOOTSTRAP DONE"
+
+  # ------------------------------------------------------------------ 5. ETL + SQL
+  GlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: cryptosentinel
+        Description: CryptoSentinel processed data (klines, news)
+
+  GlueEtlJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: cs-raw-to-parquet
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: "4.0"
+      WorkerType: G.1X
+      NumberOfWorkers: 2
+      Timeout: 20
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub s3://${BucketName}/code/glue_klines.py   # uploaded by deploy.sh up
+      DefaultArguments:
+        "--BUCKET": !Ref BucketName
+        "--DAYS": "3"
+      Tags:
+        project: cryptosentinel
+        layer: etl
+
+  GlueDailyTrigger:
+    Type: AWS::Glue::Trigger
+    Properties:
+      Name: cs-daily
+      Type: SCHEDULED
+      Schedule: cron(30 20 * * ? *)
+      StartOnCreation: true
+      Actions:
+        - JobName: !Ref GlueEtlJob
+
+  GlueCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: cs-processed
+      Role: !GetAtt GlueRole.Arn
+      DatabaseName: !Ref GlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub s3://${BucketName}/processed/klines/
+          - Path: !Sub s3://${BucketName}/processed/news/
+      SchemaChangePolicy: {UpdateBehavior: UPDATE_IN_DATABASE, DeleteBehavior: LOG}
+
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: cryptosentinel
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        BytesScannedCutoffPerQuery: 1073741824     # 1 GB per query, max ~0.5 cent
+        ResultConfiguration:
+          OutputLocation: !Sub s3://${BucketName}/athena-results/
+
+  # ------------------------------------------------------------------ 6. model serving (after training)
+  XgbModel:
+    Type: AWS::SageMaker::Model
+    Condition: HasXgb
+    Properties:
+      ExecutionRoleArn: !GetAtt SageMakerRole.Arn
+      PrimaryContainer:
+        Image: !Ref XgbImage
+        ModelDataUrl: !Ref XgbModelDataUrl
+
+  XgbEndpointConfig:
+    Type: AWS::SageMaker::EndpointConfig
+    Condition: HasXgb
+    Properties:
+      ProductionVariants:
+        - ModelName: !GetAtt XgbModel.ModelName
+          VariantName: AllTraffic
+          ServerlessConfig: {MemorySizeInMB: 2048, MaxConcurrency: 2}   # pay per request, $0 idle
+
+  XgbEndpoint:
+    Type: AWS::SageMaker::Endpoint
+    Condition: HasXgb
+    Properties:
+      EndpointName: cs-xgb
+      EndpointConfigName: !GetAtt XgbEndpointConfig.EndpointConfigName
+
+  RcfModel:
+    Type: AWS::SageMaker::Model
+    Condition: HasRcf
+    Properties:
+      ExecutionRoleArn: !GetAtt SageMakerRole.Arn
+      PrimaryContainer:
+        Image: !Ref RcfImage
+        ModelDataUrl: !Ref RcfModelDataUrl
+
+  RcfEndpointConfig:
+    Type: AWS::SageMaker::EndpointConfig
+    Condition: HasRcf
+    Properties:
+      ProductionVariants:
+        - ModelName: !GetAtt RcfModel.ModelName
+          VariantName: AllTraffic
+          ServerlessConfig: {MemorySizeInMB: 2048, MaxConcurrency: 2}
+
+  RcfEndpoint:
+    Type: AWS::SageMaker::Endpoint
+    Condition: HasRcf
+    Properties:
+      EndpointName: cs-rcf
+      EndpointConfigName: !GetAtt RcfEndpointConfig.EndpointConfigName
+
+  # ------------------------------------------------------------------ 7. monitoring
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: CryptoSentinel
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "text", "x": 0, "y": 0, "width": 24, "height": 5, "properties": {"markdown":
+            "# CryptoSentinel - live architecture\n**Binance + news** -> **Kafka on EC2** (${AppInstance}) -> **S3 lake** (${BucketName}) -> **Glue / Athena** -> **features** -> **SageMaker** (cs-rcf, cs-xgb) -> **Bedrock LLM explanation** (${LlmModel}) -> **SNS** e-mail + **DynamoDB** cs-alerts\n\nShell: EC2 console -> cs-app -> Connect -> Session Manager. The instance stops itself daily at ${AutoStopHourUtc}:00 UTC."}},
+          {"type": "metric", "x": 0, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - CPU % (Kafka + services)", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+            "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${AppInstance}"]]}},
+          {"type": "metric", "x": 12, "y": 5, "width": 12, "height": 6, "properties": {"title": "EC2 - network in (live market data)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["AWS/EC2", "NetworkIn", "InstanceId", "${AppInstance}"]]}},
+          {"type": "metric", "x": 0, "y": 11, "width": 12, "height": 6, "properties": {"title": "Bedrock - LLM invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["AWS/Bedrock", "Invocations", "ModelId", "${LlmModel}"]]}},
+          {"type": "metric", "x": 12, "y": 11, "width": 12, "height": 6, "properties": {"title": "SNS - alerts published", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["AWS/SNS", "NumberOfMessagesPublished", "TopicName", "cs-alerts"]]}},
+          {"type": "metric", "x": 0, "y": 17, "width": 12, "height": 6, "properties": {"title": "SageMaker - model invocations", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+            "metrics": [["AWS/SageMaker", "Invocations", "EndpointName", "cs-rcf", "VariantName", "AllTraffic"], ["...", "cs-xgb", ".", "."]]}},
+          {"type": "metric", "x": 12, "y": 17, "width": 12, "height": 6, "properties": {"title": "S3 data lake - objects (daily)", "region": "${AWS::Region}", "stat": "Average", "period": 86400,
+            "metrics": [["AWS/S3", "NumberOfObjects", "BucketName", "${BucketName}", "StorageType", "AllStorageTypes"]]}}
+        ]}
+
+Outputs:
+  InstanceId:
+    Value: !Ref AppInstance
+  PublicIp:
+    Value: !GetAtt AppInstance.PublicIp
+    Description: Changes after every stop/start.
+  Shell:
+    Description: Browser shell on the instance (no key needed)
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/systems-manager/session-manager/${AppInstance}?region=${AWS::Region}
+  DashboardApp:
+    Value: !Sub http://${AppInstance.PublicIp}:8501
+  CloudWatchDashboard:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/CryptoSentinel
+  DataLake:
+    Value: !Sub s3://${BucketName}
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  SageMakerRoleArn:
+    Description: Execution role for the training / processing jobs
+    Value: !GetAtt SageMakerRole.Arn

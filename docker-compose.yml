@@ -40,3 +40,7 @@ services:
   lake-sink:
     <<: *app
     command: python processing/lake_sink.py
+
+  sentinel-lite:          # simplest end-to-end prototype (rule detector + LLM explanation)
+    <<: *app
+    command: python prototype/sentinel_lite.py

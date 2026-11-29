@@ -1,0 +1,265 @@
+"""CryptoSentinel LITE - the simplest end-to-end prototype.
+
+  Kafka (closed 1-min candles + news)
+    -> features.py (the real feature code)
+    -> rule detector (stand-in for the SageMaker model, milestone 2)
+    -> explanation: LLM_PROVIDER=bedrock (Nova Lite, instance role) | groq (any
+       OpenAI-compatible API, needs LLM_API_KEY) | none (rules)
+    -> rule-based risk level
+    -> alert: logs or SNS e-mail, + JSON record in the data lake (local folder or S3)
+
+Run:  docker compose up -d sentinel-lite
+Demo: docker compose run --rm sentinel-lite python prototype/sentinel_lite.py --test-alert BTCUSDT
+      (forces one alert on the first processed minute, to see the whole chain at once)
+"""
+import argparse
+import json
+import logging
+import math
+import os
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+import requests
+
+from common.config import BINANCE_REST, KAFKA, SYMBOLS, TOPIC_KLINES, TOPIC_NEWS
+from common.notify import notify
+from common.storage import put_bytes
+from processing.features import BAR_COLS, compute_features, fill_gaps
+
+log = logging.getLogger("sentinel-lite")
+
+# ---------------------------------------------------------------- detection rule
+RET_Z, VOL_Z, RET_Z_ALONE = 4.0, 2.0, 6.0      # |move| >= 4 sigma with volume, or >= 6 sigma alone
+COOLDOWN_MS = 15 * 60_000
+CAUSES = ("news-driven", "market-wide", "possible manipulation", "unexplained")
+
+
+def _v(x) -> float:
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return x if math.isfinite(x) else 0.0
+
+
+def is_abnormal(f: dict) -> bool:
+    rz, vz = abs(_v(f.get("ret_z"))), _v(f.get("volume_z"))
+    return rz >= RET_Z_ALONE or (rz >= RET_Z and vz >= VOL_Z)
+
+
+# ---------------------------------------------------------------- context + news
+def pct(a: float, b: float) -> float:
+    return round(float(100 * (a / b - 1)), 3) if b else 0.0
+
+
+def build_context(symbol: str, frames: dict, feats: dict) -> dict:
+    moves = {s: pct(f["close"].iloc[-1], f["close"].iloc[-16]) for s, f in frames.items() if len(f) > 16}
+    f = frames[symbol]
+    return {"symbol": symbol,
+            "minute_utc": f.index[-1].strftime("%Y-%m-%d %H:%M"),
+            "price": float(f["close"].iloc[-1]),
+            "move_1m_pct": pct(f["close"].iloc[-1], f["close"].iloc[-2]),
+            "move_15m_pct": moves.get(symbol, 0.0),
+            "ret_z": round(_v(feats.get("ret_z")), 2),
+            "volume_z": round(_v(feats.get("volume_z")), 2),
+            "idio_z": round(_v(feats.get("idio_z")), 2),
+            "market_moves_15m_pct": moves,
+            "coins_up_over_1pct": int(sum(m > 1 for m in moves.values())),
+            "coins_down_over_1pct": int(sum(m < -1 for m in moves.values()))}
+
+
+def news_before(news: list, symbol: str, minute_ms: int, lookback_min=60) -> list:
+    """Only news published BEFORE the end of the alert minute can explain it."""
+    lo, hi = minute_ms - lookback_min * 60_000, minute_ms + 60_000
+    hits = [n for n in news if lo <= n["published_ms"] <= hi and (symbol in n["coins"] or not n["coins"])]
+    hits.sort(key=lambda n: n["published_ms"], reverse=True)
+    return [{"title": n["title"], "url": n["url"], "source": n["source"],
+             "minutes_before": round((hi - n["published_ms"]) / 60_000)} for n in hits[:8]]
+
+
+# ---------------------------------------------------------------- explanation
+SYSTEM = """You are a crypto market risk analyst. Explain why a coin just moved abnormally.
+Use ONLY the facts and news given. Never invent news, numbers or links.
+Causes: "news-driven" (a listed news item about this coin plausibly explains it),
+"market-wide" (most coins moved the same way), "possible manipulation" (sharp coin-specific
+move, volume spike, no relevant news), "unexplained" (none fits; an acceptable answer).
+Reply with JSON only: {"cause": one of the four, "summary": "2-3 plain sentences, no trading
+advice", "evidence_urls": [urls copied exactly from the news list], "confidence": "low|medium|high"}"""
+
+
+def rule_explanation(ctx: dict, news: list) -> dict:
+    """No-LLM baseline (also used for evaluation: does the LLM beat it?)."""
+    same_way = ctx["coins_up_over_1pct"] if ctx["move_15m_pct"] > 0 else ctx["coins_down_over_1pct"]
+    coin_news = [n for n in news if n["title"]]
+    if same_way >= 0.6 * len(ctx["market_moves_15m_pct"]):
+        cause, text = "market-wide", f"{same_way} coins moved the same way over 15 minutes."
+    elif coin_news:
+        cause, text = "news-driven", f"Recent headline: {coin_news[0]['title']}"
+    elif abs(ctx["idio_z"]) >= 4 and ctx["volume_z"] >= 3:
+        cause, text = "possible manipulation", "Sharp coin-specific move with a volume spike and no news."
+    else:
+        cause, text = "unexplained", "No matching news and no market-wide move."
+    return {"cause": cause, "summary": text, "confidence": "low",
+            "evidence_urls": [coin_news[0]["url"]] if cause == "news-driven" else [], "by": "rules"}
+
+
+def validate(x: dict, news: list) -> dict:
+    """Never trust the LLM blindly: allowed cause, real links only, no claim without evidence."""
+    allowed = {n["url"] for n in news}
+    out = {"cause": x.get("cause") if x.get("cause") in CAUSES else "unexplained",
+           "summary": str(x.get("summary", ""))[:600],
+           "evidence_urls": [u for u in x.get("evidence_urls", []) if u in allowed],
+           "confidence": x.get("confidence") if x.get("confidence") in ("low", "medium", "high") else "low"}
+    if out["cause"] == "news-driven" and not out["evidence_urls"]:
+        out["cause"], out["confidence"] = "unexplained", "low"
+    return out
+
+
+def _prompt(ctx: dict, news: list) -> str:
+    return (f"FACTS:\n{json.dumps(ctx, indent=1, default=float)}\n\n"
+            f"NEWS (most recent first):\n{json.dumps(news, indent=1)}")
+
+
+def _json_from(text: str) -> dict:
+    """Models without a JSON mode sometimes wrap the object in ```json fences or prose."""
+    return json.loads(text[text.find("{"): text.rfind("}") + 1])
+
+
+def bedrock_explanation(ctx: dict, news: list) -> dict:
+    """Amazon Bedrock (Converse API). Credentials come from the instance role: no key."""
+    import boto3
+    model = os.environ.get("LLM_MODEL", "eu.amazon.nova-lite-v1:0")
+    r = boto3.client("bedrock-runtime").converse(
+        modelId=model, system=[{"text": SYSTEM}],
+        messages=[{"role": "user", "content": [{"text": _prompt(ctx, news)}]}],
+        inferenceConfig={"temperature": 0, "maxTokens": 600})
+    out = validate(_json_from(r["output"]["message"]["content"][0]["text"]), news)
+    out["by"] = model
+    return out
+
+
+def llm_explanation(ctx: dict, news: list) -> dict:
+    provider = os.environ.get("LLM_PROVIDER", "none")
+    if provider == "bedrock":
+        return bedrock_explanation(ctx, news)
+    key = os.environ.get("LLM_API_KEY", "")
+    if provider == "none" or not key:
+        return rule_explanation(ctx, news)
+    r = requests.post(
+        os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1") + "/chat/completions",
+        headers={"Authorization": f"Bearer {key}"}, timeout=30,
+        json={"model": os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile"), "temperature": 0,
+              "response_format": {"type": "json_object"},
+              "messages": [{"role": "system", "content": SYSTEM},
+                           {"role": "user", "content": _prompt(ctx, news)}]})
+    r.raise_for_status()
+    out = validate(json.loads(r.json()["choices"][0]["message"]["content"]), news)
+    out["by"] = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+    return out
+
+
+def risk_level(ctx: dict, cause: str) -> str:
+    """Set by rules, not by the LLM: reproducible and auditable."""
+    m, rz = abs(ctx["move_15m_pct"]), abs(ctx["ret_z"])
+    if cause == "possible manipulation" or m >= 5 or rz >= 10:
+        return "high"
+    if m >= 2 or rz >= 6:
+        return "medium"
+    return "low"
+
+
+# ---------------------------------------------------------------- the service
+class SentinelLite:
+    def __init__(self, test_alert: str | None = None):
+        self.bars = {s: deque(maxlen=1500) for s in SYMBOLS}
+        self.pending = defaultdict(set)
+        self.news = deque(maxlen=1000)
+        self.last_alert: dict[str, int] = {}
+        self.test_alert = test_alert.upper() if test_alert else None
+
+    def warm_up(self):
+        end = int(time.time() // 60 * 60_000)
+        for s in SYMBOLS:
+            for start in (end - 1500 * 60_000, end - 500 * 60_000):
+                rows = requests.get(f"{BINANCE_REST}/api/v3/klines", timeout=15, params={
+                    "symbol": s, "interval": "1m", "startTime": start, "limit": 1000}).json()
+                for k in rows:
+                    if k[0] < end and (not self.bars[s] or k[0] > self.bars[s][-1][0]):
+                        self.bars[s].append((k[0], *map(float, (k[1], k[2], k[3], k[4], k[5], k[8], k[9]))))
+        log.info("warm-up done: %s", {s: len(b) for s, b in self.bars.items()})
+
+    def frame(self, s: str) -> pd.DataFrame:
+        df = pd.DataFrame(list(self.bars[s]), columns=["t"] + BAR_COLS)
+        df.index = pd.to_datetime(df.pop("t"), unit="ms", utc=True)
+        return fill_gaps(df)
+
+    def process(self, minute_ms: int):
+        frames = {s: self.frame(s) for s in SYMBOLS if len(self.bars[s]) > 60}
+        mkt = pd.DataFrame({s: np.log(f["close"]).diff() for s, f in frames.items()}).mean(axis=1)
+        feats = {s: compute_features(f, mkt).iloc[-1].to_dict() for s, f in frames.items()}
+        top = max(feats, key=lambda s: abs(_v(feats[s].get("ret_z"))))
+        log.info("minute %s | biggest move %s ret_z=%.1f", pd.Timestamp(minute_ms, unit="ms"),
+                 top, _v(feats[top].get("ret_z")))
+        for s, f in feats.items():
+            forced = self.test_alert == s
+            if (forced or is_abnormal(f)) and minute_ms - self.last_alert.get(s, 0) >= COOLDOWN_MS:
+                self.last_alert[s] = minute_ms
+                self.test_alert = None if forced else self.test_alert
+                self.alert(s, minute_ms, frames, f, forced)
+
+    def alert(self, s, minute_ms, frames, feats, forced):
+        t0 = time.time()
+        ctx = build_context(s, frames, feats)
+        news = news_before(list(self.news), s, minute_ms)
+        try:
+            x = llm_explanation(ctx, news)
+        except Exception as e:  # LLM down / bad key / bad JSON -> never lose the alert
+            log.warning("LLM failed (%s), using rules", e)
+            x = rule_explanation(ctx, news)
+        risk = risk_level(ctx, x["cause"])
+        record = {"alert_id": f"{s}-{minute_ms}", "test": forced, "risk": risk, **x,
+                  "context": ctx, "news": news, "latency_s": round(time.time() - t0, 2)}
+        now = datetime.now(timezone.utc)
+        where = put_bytes(f"alerts/dt={now:%Y-%m-%d}/{record['alert_id']}.json",
+                          json.dumps(record, indent=1, default=float).encode())
+        body = (f"{ctx['minute_utc']} UTC  {s}  {ctx['move_1m_pct']:+.2f}% in 1 min "
+                f"({ctx['ret_z']:+.1f} sigma), {ctx['move_15m_pct']:+.2f}% in 15 min\n"
+                f"Cause: {x['cause']} (confidence {x['confidence']}, by {x['by']})\n\n{x['summary']}\n\n"
+                "Sources:\n" + ("\n".join(x["evidence_urls"]) or "none") + f"\n\nRecord: {where}")
+        tag = "[TEST] " if forced else ""
+        notify(f"{tag}CryptoSentinel: {s} {risk.upper()} risk - {x['cause']}", body)
+
+    def run(self):
+        from confluent_kafka import Consumer
+        self.warm_up()
+        c = Consumer({"bootstrap.servers": KAFKA, "group.id": "sentinel-lite",
+                      "auto.offset.reset": "latest"})
+        c.subscribe([TOPIC_KLINES, TOPIC_NEWS])
+        log.info("listening to %s and %s", TOPIC_KLINES, TOPIC_NEWS)
+        while True:
+            msg = c.poll(0.5)
+            if msg is not None and not msg.error():
+                d = json.loads(msg.value())
+                if msg.topic() == TOPIC_NEWS:
+                    self.news.append(d)
+                else:
+                    s, t = d["symbol"], d["open_time_ms"]
+                    if s in self.bars and (not self.bars[s] or t > self.bars[s][-1][0]):
+                        self.bars[s].append((t, *(float(d[k]) for k in BAR_COLS)))
+                        self.pending[t].add(s)
+            now_ms = time.time() * 1000
+            for t in sorted(self.pending):
+                if len(self.pending[t]) == len(SYMBOLS) or now_ms > t + 65_000:
+                    self.process(t)
+                    del self.pending[t]
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    p = argparse.ArgumentParser()
+    p.add_argument("--test-alert", metavar="SYMBOL", help="force one alert on this coin, to demo the chain")
+    SentinelLite(p.parse_args().test_alert).run()

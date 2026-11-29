@@ -6,7 +6,8 @@ explains each shock with cited news.
 
 **Milestone 1 (this version):** project skeleton, laptop/AWS switch, ingestion
 (Binance + news into Kafka), the data lake (raw zone + 12-month history) and the
-shared feature code, with 16 unit tests.
+shared feature code, with 16 unit tests. **Prototype:** `sentinel-lite` runs the whole alert
+chain (22 tests in total), deployable on AWS as one CloudFormation stack.
 
 ```
 Binance WebSocket ─► price_producer ─► prices.trades / prices.klines ─┐
@@ -71,19 +72,46 @@ a first look at what the anomaly model will learn from.
 ```
 common/        config.py (settings), storage.py (lake: folder or S3)
 producers/     price_producer.py, news_producer.py
-processing/    lake_sink.py, features.py
+processing/    lake_sink.py, features.py, glue_klines.py (Glue ETL: raw JSON -> Parquet)
+prototype/     sentinel_lite.py (end-to-end alert chain)
 history/       download_history.py
-infra/         create_topics.sh, init_resources.py, check_binance.py, user-data.sh, teardown.sh
+infra/         cloudformation/ (the stack + deploy.sh), create_topics.sh, check_binance.py
+               (bootstrap_aws.sh, start_session.sh, status.sh, teardown.sh: old Learner Lab scripts)
 tools/         feature_preview.py
 tests/         unit tests (pytest)
 ```
 
-## Deploying to AWS later
+## Run the prototype (sentinel-lite)
 
-On the EC2 instance (see the build guide, Phase 0): clone the repo, `cp .env.aws.example .env`,
-set `BUCKET`, then `docker compose up -d --build`, `bash infra/create_topics.sh`,
-`docker compose run --rm lake-sink python infra/init_resources.py`.
-Run `infra/teardown.sh` from your laptop at the end of every AWS session.
+The whole chain, end to end: closed candles + news → features → rule detector (stand-in for
+the SageMaker model) → LLM explanation → rule-based risk level → alert (logs / SNS e-mail) +
+JSON record in `alerts/dt=…/`. The LLM is chosen in `.env`: `LLM_PROVIDER=bedrock` (Nova Lite,
+no key, on AWS), `groq` (needs `LLM_API_KEY`) or `none` (rule-based explanations).
+
+```bash
+docker compose logs -f sentinel-lite      # "minute … biggest move …" every minute
+# one full alert right away (forced on BTC, marked [TEST]):
+docker compose run --rm sentinel-lite python prototype/sentinel_lite.py --test-alert BTCUSDT
+```
+
+## Deploy on AWS (standard account, one CloudFormation stack)
+
+`infra/cloudformation/cryptosentinel.yaml` creates everything: S3 lake (kept on delete),
+DynamoDB tables, SNS topic, IAM roles, EC2 instance (Docker + this repo + `.env` wired to the
+stack, daily auto-stop), Glue ETL job + crawler, Athena workgroup, CloudWatch dashboard, and the
+SageMaker serverless endpoints once models are trained. `deploy.sh` also adds a $50 budget alert.
+
+```bash
+aws login                                             # once per 12 h (browser)
+bash infra/cloudformation/deploy.sh up                # asks for your IP and e-mail (~10 min)
+bash infra/cloudformation/deploy.sh status            # links: shell, dashboard, CloudWatch
+bash infra/cloudformation/deploy.sh stop | start      # stopped = no compute cost
+bash infra/cloudformation/deploy.sh down              # delete all but the data lake
+```
+
+Shell on the instance: EC2 console → `cs-app` → Connect → Session Manager (no SSH key).
+First-boot log: `sudo tail /var/log/cs-bootstrap.log` (last line `BOOTSTRAP DONE`).
+Console-only step: confirm the SNS e-mail. The repository must stay public: the instance clones it.
 
 ## Notes
 
