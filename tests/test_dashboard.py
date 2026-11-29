@@ -41,6 +41,12 @@ REPORT = {"run": "20261129-1706", "history_from": "2025-11-02", "history_to": "2
                          "train_until": "2026-08-31", "feature_importance_gain": {"rv_60m": 325.8, "rv_1d": 62.1}}}
 
 
+@pytest.fixture(autouse=True)
+def fresh_cache():
+    import streamlit as st
+    st.cache_data.clear()       # the app caches reads for ~1 min: never share them between tests
+
+
 @pytest.fixture
 def fake_backend(monkeypatch):
     import common.serving as serving
