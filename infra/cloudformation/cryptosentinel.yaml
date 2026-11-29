@@ -315,10 +315,14 @@ Resources:
           systemctl enable --now docker
           usermod -aG docker ec2-user
           usermod -aG docker ssm-user 2>/dev/null || true
-          mkdir -p /usr/local/lib/docker/cli-plugins
-          curl -sSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
-            -o /usr/local/lib/docker/cli-plugins/docker-compose
-          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          # pinned versions: recent Compose needs buildx >= 0.17, which Amazon Linux does not ship
+          P=/usr/local/lib/docker/cli-plugins
+          mkdir -p $P
+          curl -sSfL https://github.com/docker/buildx/releases/download/v0.19.3/buildx-v0.19.3.linux-amd64 \
+            -o $P/docker-buildx
+          curl -sSfL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64 \
+            -o $P/docker-compose
+          chmod +x $P/docker-buildx $P/docker-compose
           # 2. Application code + settings (wired to the resources of this stack)
           git clone ${RepoUrl} /home/ec2-user/cryptosentinel
           cd /home/ec2-user/cryptosentinel
