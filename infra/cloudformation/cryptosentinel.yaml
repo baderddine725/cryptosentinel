@@ -210,7 +210,7 @@ Resources:
                          dynamodb:DescribeTable]
                 Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/cs-*
               - Effect: Allow
-                Action: [sns:Publish]
+                Action: [sns:Publish, sns:Subscribe]     # Subscribe: web app sign-up form (double opt-in)
                 Resource: !Ref AlertTopic
               - Effect: Allow      # cross-region inference: the eu.* profile routes to other EU regions
                 Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]

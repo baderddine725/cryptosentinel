@@ -127,6 +127,84 @@ function bindTable(root, state, rerender, onRow) {
   root.querySelectorAll("tr[data-sym]").forEach((tr) => tr.addEventListener("click", () => onRow(tr.dataset.sym)));
 }
 
+// ---------------------------------------------------------------- e-mail subscription (double opt-in)
+function subscribePanel(sub, cfg) {
+  const sevs = ["high", "medium", "low"];
+  const all = sub.symbols === "all";
+  const msg = sub.msg ? `<div class="sub-msg ${sub.ok ? "ok" : "err"}" role="status">${esc(sub.msg)}</div>` : "";
+  if (!sub.open) {
+    return `<section class="panel sub-cta"><div class="panel-b" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+      <div style="flex:1;min-width:240px"><b>Get these alerts by e-mail</b>
+        <div class="note">Choose severities and assets. AWS sends a confirmation link first; every alert has an unsubscribe link.</div></div>
+      ${msg}<button class="btn primary" id="sub-open">Subscribe</button></div></section>`;
+  }
+  return `<section class="panel"><div class="panel-h"><h2>Alert e-mails</h2><span class="sub">double opt-in via Amazon SNS · unsubscribe from any e-mail</span>
+      <div class="right"><button class="icon-btn" id="sub-close" title="Close" aria-label="Close">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div></div>
+    <form class="panel-b sub-form" id="sub-form" novalidate>
+      <label class="fld"><span class="label">E-mail</span>
+        <input class="input" type="email" id="sub-email" name="email" autocomplete="email" required maxlength="254"
+          placeholder="you@company.com" value="${esc(sub.email)}"></label>
+      <input type="text" name="website" id="sub-website" tabindex="-1" autocomplete="off" class="hp" aria-hidden="true">
+      <div class="fld"><span class="label">Severity</span><div class="chips">
+        ${sevs.map((k) => `<button type="button" class="filter ${sub.risks.includes(k) ? "on" : ""}" data-sub-risk="${k}">
+          <span class="dot" style="background:${{ high: C.neg, medium: C.warn, low: C.pos }[k]}"></span>${k[0].toUpperCase() + k.slice(1)}</button>`).join("")}</div></div>
+      <div class="fld wide"><span class="label">Assets</span><div class="chips">
+        <button type="button" class="filter ${all ? "on" : ""}" data-sub-sym="all">All assets</button>
+        ${cfg.symbols.map((x) => `<button type="button" class="filter ${!all && sub.symbols.includes(x) ? "on" : ""}" data-sub-sym="${esc(x)}">${esc(short(x))}</button>`).join("")}</div></div>
+      <div class="fld"><span class="label">Options</span><div class="chips">
+        <button type="button" class="filter ${sub.tests ? "on" : ""}" id="sub-tests">Include test alerts</button></div></div>
+      <div class="sub-actions">${msg}
+        <button class="btn primary" type="submit" ${sub.busy ? "disabled" : ""}>${sub.busy ? "Sending…" : "Send confirmation e-mail"}</button></div>
+    </form></section>`;
+}
+
+function bindSubscribe(root, s, ctx) {
+  const sub = s.sub;
+  const redraw = () => ctx.rerender();
+  root.querySelector("#sub-open")?.addEventListener("click", () => { sub.open = true; sub.msg = ""; redraw(); });
+  root.querySelector("#sub-close")?.addEventListener("click", () => { sub.open = false; sub.msg = ""; redraw(); });
+  const email = root.querySelector("#sub-email");
+  if (!email) return;
+  email.addEventListener("input", () => { sub.email = email.value; });
+  root.querySelectorAll("[data-sub-risk]").forEach((b) => b.addEventListener("click", () => {
+    const k = b.dataset.subRisk;
+    sub.risks = sub.risks.includes(k) ? sub.risks.filter((x) => x !== k) : [...sub.risks, k];
+    redraw();
+  }));
+  root.querySelectorAll("[data-sub-sym]").forEach((b) => b.addEventListener("click", () => {
+    const k = b.dataset.subSym;
+    if (k === "all") sub.symbols = "all";
+    else {
+      const cur = sub.symbols === "all" ? [] : sub.symbols;
+      const next = cur.includes(k) ? cur.filter((x) => x !== k) : [...cur, k];
+      sub.symbols = next.length ? next : "all";
+    }
+    redraw();
+  }));
+  root.querySelector("#sub-tests").addEventListener("click", () => { sub.tests = !sub.tests; redraw(); });
+  root.querySelector("#sub-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    sub.email = email.value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(sub.email)) { sub.ok = false; sub.msg = "Please enter a valid e-mail address."; return redraw(); }
+    if (!sub.risks.length) { sub.ok = false; sub.msg = "Choose at least one severity."; return redraw(); }
+    sub.busy = true; sub.msg = ""; redraw();
+    try {
+      const r = await fetch("/api/subscribe", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: sub.email, risks: sub.risks, symbols: sub.symbols, tests: sub.tests,
+          website: root.querySelector("#sub-website")?.value || "" }) });
+      const d = await r.json().catch(() => ({}));
+      sub.ok = r.ok;
+      sub.msg = r.ok ? d.message : d.detail || "Something went wrong, please try again.";
+      if (r.ok) { sub.open = false; sub.email = ""; }
+    } catch {
+      sub.ok = false; sub.msg = "Network error, please try again.";
+    } finally {
+      sub.busy = false; redraw();
+    }
+  });
+}
+
 const newsRow = (n) => `<div class="story"><span class="t">${esc(fmt.hm(n.time))}</span><div>
   ${safeUrl(n.url) ? `<a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>` : esc(n.title)}
   <div class="m">${chip(n.coin === "MARKET" ? "Market" : short(n.coin))}<span>${esc(n.source)}</span><span class="dim">${esc(fmt.ago(n.published_ms))}</span>
@@ -244,6 +322,7 @@ export const views = {
       shown.forEach((a) => (byDay[fmt.day(a.time)] ||= []).push(a));
       const counts = Object.fromEntries(["high", "medium", "low"].map((k) => [k, alerts.filter((a) => a.risk === k && (f.tests || !a.test)).length]));
       return `
+      ${subscribePanel(s.sub, cfg)}
       <div class="toolbar">
         ${["high", "medium", "low"].map((k) => `<button class="filter ${f.sev.includes(k) ? "on" : ""}" data-sev="${k}">
           <span class="dot" style="background:${{ high: C.neg, medium: C.warn, low: C.pos }[k]}"></span>${k[0].toUpperCase() + k.slice(1)} <span class="mono dim">${counts[k]}</span></button>`).join("")}
@@ -257,6 +336,7 @@ export const views = {
     },
     mount(root, d, s, ctx) {
       bindCards(root);
+      bindSubscribe(root, s, ctx);
       root.querySelectorAll("[data-sev]").forEach((b) => b.addEventListener("click", () => {
         const k = b.dataset.sev, sev = s.alertFilter.sev;
         s.alertFilter.sev = sev.includes(k) ? sev.filter((x) => x !== k) : [...sev, k];

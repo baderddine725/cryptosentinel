@@ -77,7 +77,7 @@ def test_whole_chain_on_a_spike(monkeypatch):
     import prototype.sentinel_lite as sl
 
     sent, saved = [], []
-    monkeypatch.setattr(sl, "notify", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(sl, "notify", lambda subject, body, attrs=None: sent.append((subject, body, attrs)))
     monkeypatch.setattr(sl, "put_bytes", lambda key, body: saved.append(key) or f"lake/{key}")
     monkeypatch.setenv("LLM_PROVIDER", "none")              # rule-based explanation, no network
 
@@ -98,8 +98,9 @@ def test_whole_chain_on_a_spike(monkeypatch):
     bot.process(t0 + 1399 * 60_000)
 
     assert len(sent) == 1, sent
-    subject, body = sent[0]
+    subject, body, attrs = sent[0]
     assert "BTCUSDT" in subject and "possible manipulation" in subject   # coin-specific, no news
+    assert attrs == {"symbol": "BTCUSDT", "risk": "high", "test": "false"}  # used by subscriber filters
     assert "HIGH" in subject
     assert saved and saved[0].startswith("alerts/dt=")
 
@@ -148,7 +149,7 @@ def test_model_detector_drives_alerts(monkeypatch):
     import prototype.sentinel_lite as sl
 
     sent = []
-    monkeypatch.setattr(sl, "notify", lambda subject, body: sent.append((subject, body)))
+    monkeypatch.setattr(sl, "notify", lambda subject, body, attrs=None: sent.append((subject, body, attrs)))
     monkeypatch.setattr(sl, "put_bytes", lambda key, body: f"lake/{key}")
     monkeypatch.setenv("LLM_PROVIDER", "none")
     bot = sl.SentinelLite()

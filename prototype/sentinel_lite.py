@@ -341,8 +341,12 @@ class SentinelLite:
                    if ctx.get("forecast_vol_60m_pct") is not None else "")
                 + f"Cause: {x['cause']} (confidence {x['confidence']}, by {x['by']})\n\n{x['summary']}\n\n"
                 "Sources:\n" + ("\n".join(x["evidence_urls"]) or "none") + f"\n\nRecord: {where}")
+        if os.environ.get("DASHBOARD_URL"):
+            body += f"\nOpen in CryptoSentinel: {os.environ['DASHBOARD_URL'].rstrip('/')}/#/risk"
         tag = "[TEST] " if forced else ""
-        notify(f"{tag}CryptoSentinel: {s} {risk.upper()} risk - {x['cause']}", body)
+        # attributes drive each subscriber's SNS filter policy (severity / assets / test alerts)
+        notify(f"{tag}CryptoSentinel: {s} {risk.upper()} risk - {x['cause']}", body,
+               {"symbol": s, "risk": risk, "test": "true" if forced else "false"})
 
     def run(self):
         from confluent_kafka import Consumer

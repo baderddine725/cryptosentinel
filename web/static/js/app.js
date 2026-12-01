@@ -11,6 +11,7 @@ const state = {
   sort: { key: "score", asc: false },
   alertFilter: { sev: ["high", "medium", "low"], asset: "all", tests: true },
   newsFilter: "all",
+  sub: { open: false, email: "", risks: ["high", "medium"], symbols: "all", tests: false, busy: false, msg: "", ok: false },
 };
 let cfg = { symbols: [], windows: [1, 3, 6, 12, 24, 48] };
 let current = null;        // { view, data }
@@ -111,6 +112,8 @@ async function load(manual = false) {
     lastOk = Date.now();
     banner("");
     const y = window.scrollY;
+    // background refresh: never re-render under someone who is filling in a form
+    if (!changed && !manual && document.activeElement?.closest?.("#view form")) return;
     render();
     if (!changed) window.scrollTo(0, y);          // background refresh keeps the reading position
   } catch (e) {

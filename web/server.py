@@ -1,13 +1,14 @@
 """CryptoSentinel web app: a read-only JSON API over the serving layer + the static front end.
 
 Run:  uvicorn web.server:app --host 0.0.0.0 --port 8501      (docker compose service "dashboard")
-API:  /api/summary  /api/market  /api/alerts  /api/news  /api/models  /api/health   (GET only)
+API:  GET /api/summary /api/market /api/alerts /api/news /api/models /api/health
+      POST /api/subscribe (e-mail alerts, double opt-in via SNS, see web/subscribe.py)
 """
 import logging
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -77,6 +78,23 @@ def models():
 @app.get("/api/health")
 def health(hours: int = Query(6)):
     return run(data.health, window(hours))
+
+
+@app.post("/api/subscribe")
+async def subscribe(request: Request):
+    from web import subscribe as sub
+    if int(request.headers.get("content-length") or 0) > 4096:
+        raise HTTPException(413, "request too large")
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "invalid JSON")
+    # behind no proxy: the socket peer is the visitor
+    client = request.client.host if request.client else "unknown"
+    try:
+        return sub.subscribe(body, client)
+    except sub.SubscribeError as e:
+        raise HTTPException(e.status, str(e))
 
 
 @app.get("/api/config")

@@ -177,6 +177,28 @@ select.filter { appearance: none; padding-right: 26px; background-image:
 .toolbar { display: flex; align-items: center; gap: var(--sp2); flex-wrap: wrap; }
 .toolbar .count { margin-left: auto; color: var(--t3); font-size: 12px; }
 
+/* ---------------------------------------------------------------- forms (alert subscription) */
+.btn { height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--s2);
+  color: var(--t1); font-weight: 600; font-size: 12.5px; cursor: pointer; white-space: nowrap; transition: all .15s; }
+.btn:hover { border-color: var(--t4); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #04121C; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn:disabled { opacity: .55; cursor: progress; }
+.input { height: 34px; width: 100%; max-width: 360px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line-2);
+  background: var(--bg); color: var(--t1); font: 13px var(--sans); outline: none; transition: border-color .15s, box-shadow .15s; }
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+.input::placeholder { color: var(--t4); }
+.sub-form { display: grid; grid-template-columns: minmax(220px, 1fr) auto; gap: 16px 28px; align-items: start; }
+.sub-form .fld { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sub-form .fld.wide { grid-column: 1 / -1; }
+.sub-actions { grid-column: 1 / -1; display: flex; align-items: center; justify-content: flex-end; gap: 14px; flex-wrap: wrap;
+  border-top: 1px solid var(--line); padding-top: 14px; }
+.hp { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
+.sub-msg { font-size: 12.5px; padding: 6px 10px; border-radius: 6px; max-width: 70ch; }
+.sub-msg.ok { color: var(--pos); background: var(--pos-dim); }
+.sub-msg.err { color: #FFB4B2; background: var(--neg-dim); }
+@media (max-width: 720px) { .sub-form { grid-template-columns: minmax(0, 1fr); } }
+
 /* ---------------------------------------------------------------- asset strip */
 .assets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; background: var(--line);
   border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
