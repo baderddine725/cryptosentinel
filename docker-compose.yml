@@ -45,9 +45,9 @@ services:
     <<: *app
     command: python prototype/sentinel_lite.py
 
-  dashboard:              # http://<public IP>:8501 (security group: your IP only)
+  dashboard:              # http://<Elastic IP>:8501 · read-only API + front end (web/)
     <<: *app
-    command: streamlit run dashboard/app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true --browser.gatherUsageStats false
+    command: uvicorn web.server:app --host 0.0.0.0 --port 8501 --workers 1 --no-access-log
 
   trainer:                # offline training, run on demand: docker compose run --rm trainer python ml/train.py
     build: {context: ., dockerfile: Dockerfile.train}

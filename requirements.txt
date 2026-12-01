@@ -8,4 +8,6 @@ numpy>=1.26,<3
 pandas>=2.1,<3
 pyarrow>=15
 pytest>=8
-streamlit==1.40.2       # dashboard/app.py (bundles altair for the charts)
+fastapi==0.115.5        # web/server.py: read-only API + static front end
+uvicorn==0.32.1
+httpx==0.27.2           # FastAPI TestClient (tests)

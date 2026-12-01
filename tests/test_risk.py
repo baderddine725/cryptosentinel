@@ -1,7 +1,6 @@
 import pandas as pd
 
-from dashboard import components as ui
-from dashboard.risk import market_risk
+from web.risk import market_risk
 
 NOW = 1_800_000_000_000
 
@@ -33,13 +32,3 @@ def test_levels():
 
 def test_old_and_test_alerts_ignored():
     assert market_risk(latest(), [alert("high", 90), alert("high", 5, test=True)], 0.738, NOW)[0] == "normal"
-
-
-def test_html_is_escaped():
-    a = {"risk": "high", "symbol": "BTC<script>", "summary": "<img src=x onerror=alert(1)>", "cause": "news-driven",
-         "minute_utc": "2026", "confidence": "high", "latency_s": 1}
-    html = ui.alert_card(a, {"move_1m_pct": -1.0, "ret_z": -7.0})
-    assert "<script>" not in html and "<img" not in html and "&lt;img" in html
-    assert ui.safe_url("javascript:alert(1)") is None and ui.safe_url("https://x.y/a?b=1&c=2") == "https://x.y/a?b=1&amp;c=2"
-    item = ui.news_item({"title": "<b>x</b>", "url": "javascript:bad", "source": "s", "coin": "BTCUSDT"}, "1 min ago")
-    assert "javascript" not in item and "&lt;b&gt;" in item

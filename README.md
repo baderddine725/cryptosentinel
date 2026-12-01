@@ -109,9 +109,12 @@ bash infra/cloudformation/deploy.sh stop | start      # stopped = no compute cos
 bash infra/cloudformation/deploy.sh down              # delete all but the data lake
 ```
 
-Dashboard: `http://<instance public IP>:8501` (port open to the IP given to `deploy.sh up` only;
-the public IP changes at every stop/start, `deploy.sh start` prints it). It reads the DynamoDB
-serving layer (`cs-live`, `cs-alerts`, `cs-news`) that `sentinel-lite` fills every minute.
+Web app: `http://<Elastic IP>:8501` (public and read-only by default, `PublicDashboard=false` limits
+it to your IP). `web/` = a FastAPI JSON API (`web/data.py` reads the DynamoDB serving layer
+`cs-live` / `cs-alerts` / `cs-news` and the model reports in S3, cached ~1 min for all visitors)
+and a front end in plain HTML/CSS/JS + Plotly.js (`web/static/`): Overview (risk regime, market
+stress), Market intelligence, Risk monitoring (alert timeline), News intelligence, Model
+observability, System health. Run it locally: `uvicorn web.server:app --port 8501`.
 
 Train and serve the models (the Free plan has no SageMaker training quota, so training runs on
 the instance and SageMaker serves):

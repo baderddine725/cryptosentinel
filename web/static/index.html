@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CryptoSentinel · Risk Intelligence</title>
+  <meta name="description" content="Real-time crypto risk intelligence: anomaly detection, volatility forecasting and AI-explained alerts.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310141B'/%3E%3Cpath d='M7 20l5-6 4 3 5-8 4 4' stroke='%234CC2FF' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='9' r='2.4' fill='%23F0524F'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/app.css">
+  <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" defer></script>
+  <script type="module" src="/static/js/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="rail">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect x=".5" y=".5" width="31" height="31" rx="8" fill="#10141B" stroke="#1F2633"/>
+        <path d="M7 20l5-6 4 3 5-8 4 4" stroke="#4CC2FF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        <circle cx="21" cy="9" r="2.3" fill="#F0524F"/>
+      </svg>
+      <div class="txt"><div class="name">CryptoSentinel</div><div class="sub">Risk intelligence</div></div>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="rail-foot">
+      <div>10 assets · Binance spot</div>
+      <div>SageMaker · Isolation Forest · XGBoost</div>
+      <div id="foot-run" class="mono"></div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="bar">
+      <h1 id="title">Overview</h1>
+      <div class="meta">
+        <span class="md" title="Freshness of the newest closed minute"><span class="dot" id="st-dot"></span>
+          <span id="st-text" style="margin-left:6px">Connecting</span></span>
+        <span class="sep md"></span>
+        <span class="opt">Data <b id="st-fresh">—</b></span>
+        <span class="opt">Engine <b id="st-engine">—</b></span>
+        <span class="opt md">Last minute <b id="st-last">—</b></span>
+        <span class="seg" id="window" aria-label="Time window"></span>
+        <button class="icon-btn" id="refresh" title="Refresh now" aria-label="Refresh">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+        </button>
+      </div>
+    </header>
+    <div class="banner" id="banner" role="status"></div>
+    <main class="workspace" id="view" aria-live="polite"></main>
+  </div>
+</div>
+</body>
+</html>
